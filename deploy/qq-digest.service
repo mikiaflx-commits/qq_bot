@@ -1,0 +1,18 @@
+[Unit]
+Description=QQ Private Digest and web management
+
+[Service]
+WorkingDirectory=/home/admin/qq_bot
+ExecStart=/home/admin/qq_bot/runtime/node/bin/node /home/admin/qq_bot/cloud.mjs
+Restart=always
+RestartSec=8
+UMask=0077
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+Environment=NODE_ENV=production
+Environment=TZ=Asia/Shanghai
+
+[Install]
+WantedBy=default.target

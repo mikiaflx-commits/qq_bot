@@ -1,0 +1,17 @@
+[Unit]
+Description=Cloudflare Tunnel for bot.mikiaflx.uk
+After=qq-digest.service
+
+[Service]
+WorkingDirectory=/home/admin/qq_bot
+ExecStart=/home/admin/qq_bot/runtime/cloudflared --no-autoupdate tunnel --config /home/admin/qq_bot/private/tunnel.yml run
+Restart=always
+RestartSec=8
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+RestrictSUIDSGID=yes
+TimeoutStopSec=40
+
+[Install]
+WantedBy=default.target
