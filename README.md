@@ -9,6 +9,16 @@
 
 同一个机器人只运行一个版本。两版的设置、绑定和记录各自保存。
 
+## 更新云端版
+
+本私有仓库已配置[自动部署工作流](./.github/workflows/deploy.yml)。合并到 `main` 或直接推送到 `main` 都会触发发布。只更新云端应用，Windows 桌面版仍需在本机单独构建。
+
+1. 提交前检查改动和测试结果。要发布时，将变更合入或推送到 `main`。
+2. 打开 [GitHub Actions 发布记录](https://github.com/mikiaflx-commits/qq_bot/actions/workflows/deploy.yml)，选择最新提交，查看 `test` 和 `deploy` 两个任务。发布日志中的 `Production verified` 后面应是本次提交的 SHA。已过期的提交会跳过发布。
+3. 应用重启后，重新登录[管理台](https://bot.mikiaflx.uk/)查看机器人状态。已保存的设置和记录会保留，进行中的 AI 问答会中断。
+
+部署失败或需要撤销变更时，请看[日常发布与回退](./云端使用说明.md#日常发布与回退)。首次接入自动部署或维护服务器接收端，请看[部署说明](./deploy/README.md)。
+
 ## 安装和测试
 
 安装 Node.js **22.13 或更高版本**及 npm，在项目根目录运行以下命令。测试和演示使用模拟数据，无需 QQ 或 OpenAI 凭据。
@@ -19,9 +29,9 @@ npm test
 npm run demo
 ```
 
-## 启动
+## 首次单机启动
 
-**云端版**使用 Linux，示例部署目录为 `/home/admin/qq_bot`。先在服务器项目目录安装依赖，将 `cloud.mjs` 中的 `hostname` 配置为自己管理的域名，再按[安装与运行](./云端使用说明.md#安装与运行)配置 HTTPS 代理和持续运行服务。
+**云端版**使用 Linux，示例部署目录为 `/home/admin/qq_bot`。以下命令适用于从源码首次独立启动。已接入自动部署的服务器无需重复初始化或另开进程。先在服务器项目目录安装依赖，将 `cloud.mjs` 中的 `hostname` 配置为自己管理的域名，再按[安装与运行](./云端使用说明.md#安装与运行)配置 HTTPS 代理和持续运行服务。
 
 ```sh
 cd /home/admin/qq_bot

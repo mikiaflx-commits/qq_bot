@@ -19,3 +19,7 @@ preview.png
 *.log
 *.tgz
 *.tar.gz
+automation/
+current
+releases/
+.release-pending.json

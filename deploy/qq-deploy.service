@@ -1,0 +1,19 @@
+[Unit]
+Description=QQ bot signed release receiver
+After=qq-digest.service
+
+[Service]
+WorkingDirectory=/home/admin/qq_bot
+ExecStart=/home/admin/qq_bot/runtime/node/bin/node /home/admin/qq_bot/automation/receiver.mjs
+Restart=always
+RestartSec=8
+TimeoutStopSec=150
+UMask=0077
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+Environment=TZ=Asia/Shanghai
+
+[Install]
+WantedBy=default.target
