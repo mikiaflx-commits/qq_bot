@@ -1,6 +1,7 @@
 'use strict';
 const $ = id=>document.getElementById(id);
-let state, dirty=false, aiDirty=false, pending=false, authBusy=false, session=0, query=0, revision;
+let state, dirty=false, aiDirty=false, scheduleDirty=false, pending=false, authBusy=false, session=0, query=0, revision;
+const pushTimeOf=s=>s.pushTime??'21:00';
 const phases={new:'待配置',stopped:'已暂停',connecting:'连接中',online:'在线',reconnecting:'重连中',error:'连接失败'};
 function message(id,text,ok=false){
   $(id).textContent=text;
@@ -32,7 +33,7 @@ async function api(path,body){
   return data;
 }
 function loggedOut(){
-  session++;query++;state=null;dirty=false;aiDirty=false;
+  session++;query++;state=null;dirty=false;aiDirty=false;scheduleDirty=false;
   $('panel').hidden=true;
   hideArchive();
   $('acceptBinding').checked=false;
@@ -40,8 +41,9 @@ function loggedOut(){
   $('config').reset();$('ai').reset();$('signin').reset();$('change').reset();
   for(const id of ['pass','appid','secret','names','apiKey','old','fresh','repeat','keyword'])$(id).value='';
   $('code').textContent='等待连接';$('daily').textContent='';
+  $('pushTime').value=$('savedPushTime').textContent='';
   $('copy').disabled=true;
-  for(const id of ['issue','actionInfo','aiInfo','loginError','copied','changeError'])message(id,'');
+  for(const id of ['issue','actionInfo','aiInfo','scheduleInfo','loginError','copied','changeError'])message(id,'');
   $('access').hidden=false;
 }
 function renderModels(s,reload){
@@ -58,7 +60,14 @@ function render(s,saved=''){
   if(!Array.isArray(s.groups) || typeof s.aiStatus!=='string')throw new Error('无法确认登录状态，请刷新重试。');
   $('access').hidden=true;
   $('panel').hidden=false;
-  const refresh=!dirty && !aiDirty && state?.revision!==s.revision;
+  const refresh=saved!=='schedule' && !dirty && !aiDirty && !scheduleDirty && (!state || revision!==s.revision);
+  const savedTime=pushTimeOf(s);
+  $('savedPushTime').textContent=savedTime;
+  if(!state || saved==='login' || saved==='schedule' || (!scheduleDirty && pushTimeOf(state)!==savedTime)){
+    $('pushTime').value=savedTime;
+    scheduleDirty=false;
+    message('scheduleInfo','');
+  }
   if(refresh || saved==='login' || saved==='save'){
     $('appid').value=s.appId;
     $('secret').value='';
@@ -85,10 +94,10 @@ function render(s,saved=''){
   const before=state;
   state=s;
   if(Array.isArray(s.archiveApps)){
-    if(!before || before.appId!==s.appId || before.revision!==s.revision)hideArchive();
+    if(!before || before.appId!==s.appId || (before.revision!==s.revision && saved!=='schedule'))hideArchive();
     else if(archivePage && !pending && !$('recordBody').hidden) {
       if(s.erased!==archivePage.erased)loadPage(1,'记录已在其他窗口删除，列表已更新。');
-      else if(s.changed!==archivePage.changed)message('archiveInfo','消息或分类已更新，点「查询」刷新列表。',true);
+      else if(s.changed!==archivePage.changed)loadPage(archivePage.page,'消息或分类已更新。',true);
     }
   }
   $('status').textContent=phases[s.phase] || '同步中';
@@ -104,7 +113,7 @@ function render(s,saved=''){
   $('switch').textContent=s.enabled?'暂停机器人':'启动机器人';
   $('switch').classList.toggle('stop',s.enabled);
   $('save').textContent=s.configured?'保存并重连':'保存并连接';
-  message('issue',(dirty || aiDirty) && s.revision!==revision ? '其他设备已更新设置，请刷新页面再编辑。':s.warning);
+  message('issue',(dirty || aiDirty || scheduleDirty) && s.revision!==revision ? '其他设备已更新设置，请刷新页面再编辑。':s.warning);
 }
 $('acceptBinding').onchange=()=>{if(state)render(state);};
 
@@ -196,22 +205,36 @@ function drawRows(data){
   }
   updateSelection();
 }
-async function loadPage(page=1,note=''){
+function readCriteria(){
+  return {query:$('keyword').value.trim(),group:$('recordGroup').value,kind:$('recordKind').value,from:$('from').value,to:$('to').value};
+}
+function deferRefresh(){
+  if(!selection().length && !$('retire').open &&
+    Object.entries(readCriteria()).every(([key,value])=>value===(criteria[key]||'')))return false;
+  message('archiveInfo','消息或分类有更新。已保留你的操作，点「查询」刷新列表。',true);
+  return true;
+}
+async function loadPage(page=1,note='',refresh=false){
   if(!state || $('recordBody').hidden)return;
+  const previous=archivePage;
+  if(refresh && (previous.refreshing || deferRefresh()))return;
   const appId=$('recordApp').value;
   const req=++archiveQuery;
-  clearRows();
+  if(!refresh)clearRows();
   if(!appId){message('archiveInfo','请先保存机器人设置，完成绑定后即可收录。',true);return;}
-  message('archiveInfo','正在读取…',true);
+  if(refresh)previous.refreshing=true;
+  else message('archiveInfo','正在读取…',true);
   try {
     const data=await api('archive',{...criteria,appId,page,revision:state.revision});
-    if(req!==archiveQuery)return;
+    // 等待刷新时可能开始勾选或调整筛选条件，不能用新页面覆盖操作。
+    if(req!==archiveQuery || (refresh && deferRefresh()))return;
     const last=Math.ceil(data.total/data.pageSize)||1;
     if(page>last)return loadPage(last,note);
     archivePage=data;
     drawRows(data);
     message('archiveInfo',note,true);
   } catch(e) {if(req===archiveQuery)message('archiveInfo',e.message);}
+  finally{if(refresh)previous.refreshing=false;}
 }
 function resetFilters(){
   criteria={};
@@ -233,7 +256,7 @@ $('showRecords').onclick=()=>{
 $('filters').onsubmit=e=>{
   e.preventDefault();
   if(pending)return;
-  criteria={query:$('keyword').value.trim(),group:$('recordGroup').value,kind:$('recordKind').value,from:$('from').value,to:$('to').value};
+  criteria=readCriteria();
   return loadPage();
 };
 $('recordApp').onchange=resetFilters;
@@ -248,7 +271,7 @@ $('classifyRecords').onclick=async()=>{
   if(pending || !archivePage || !canClassify())return;
   const {appId,page,erased}=archivePage;
   const ids=selection();
-  if(!ids.length || !confirm('将选中的 '+ids.length+' 条文字、群序号和收录时间发送至 OpenAI 分类？将消耗 API 额度，保存新分类和任务建议优先级，原文保持不变。'))return;
+  if(!ids.length || !confirm('将选中的 '+ids.length+' 条文字、群序号和收录时间发送至 OpenAI 分类？这会消耗 API 额度，替换所选记录的分类和优先级，包括你手动确认过的结果。原文保持不变。'))return;
   const sid=session,req=++archiveQuery;
   const controls=Array.from(document.querySelectorAll('#filters input,#filters select,#filters button,#retireForm button,#items input,#choosePage'));
   pending=true;query++;
@@ -346,6 +369,21 @@ $('exit').onclick=async()=>{
 };
 $('config').oninput=()=>{dirty=true; message('actionInfo','');};
 $('ai').oninput=()=>{aiDirty=true; message('aiInfo','');};
+$('schedule').oninput=$('pushTime').onchange=()=>{
+  scheduleDirty=true;
+  message('scheduleInfo','推送时间尚未保存。',true);
+};
+$('schedule').onsubmit=e=>{
+  e.preventDefault();
+  if(!state || pending)return;
+  const pushTime=$('pushTime').value;
+  if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(pushTime))return message('scheduleInfo','请输入有效时间，例如 08:30。');
+  if(pushTime===pushTimeOf(state)){
+    scheduleDirty=false;
+    return message('scheduleInfo','推送时间未变，仍为北京时间 '+pushTime+'。',true);
+  }
+  return change('schedule',{pushTime},'已保存。每日推送时间为北京时间 '+pushTime+'。');
+};
 $('summaryModel').onchange=$('chatModel').onchange=()=>{
   aiDirty=true;
   message('aiInfo','模型选择尚未保存。保存后从下一次请求生效。',true);
@@ -361,12 +399,13 @@ async function change(action,data,success){
   if(pending || !state)return;
   const sid=session;
   pending=true; query++;
-  const controls=document.querySelectorAll('#config input,#config textarea,#config button,#ai input,#ai select,#ai button');
-  const info=action==='ai'?'aiInfo':'actionInfo';
+  const controls=document.querySelectorAll('#config input,#config textarea,#config button,#ai input,#ai select,#ai button,#schedule input,#schedule button');
+  const info=action==='ai'?'aiInfo':action==='schedule'?'scheduleInfo':'actionInfo';
   controls.forEach(el=>el.disabled=true);
   message(info,'正在提交…',true);
   try{
     const result=await api(action,{...data,revision});
+    if(action==='schedule' && result.pushTime!==data.pushTime)throw new Error('未能确认推送时间，请刷新后核对。');
     if(sid===session){render(result,action); message(info,success,true);}
   }catch(e){if(sid===session) message(info,e.message);}
   finally{pending=false;controls.forEach(el=>el.disabled=false);}

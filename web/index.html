@@ -27,7 +27,7 @@
     <section class="sign">
       <div class="night">
         <div class="brand"><img src="/mark.svg" width="38" height="38" alt="">群消息助手</div>
-        <div class="evening"><p>每日群消息晚报</p><div class="time">21:00</div><p>北京时间</p></div>
+        <div class="evening"><div class="time">每日简报</div><p>按北京时间定时私聊推送</p></div>
         <svg class="scene" viewBox="0 0 480 230" aria-hidden="true"><use href="#moon"/></svg>
       </div>
       <form id="signin">
@@ -49,11 +49,24 @@
     </header>
     <div class="banner night">
       <svg class="scene" viewBox="0 0 480 230" aria-hidden="true"><use href="#moon"/></svg>
-      <div><h1>每日晚报 <span id="status">正在同步</span></h1>
-      <p>每天 <b>21:00</b>（北京时间）私聊推送</p>
+      <div><h1>每日简报 <span id="status">正在同步</span></h1>
+      <p>每天 <b id="savedPushTime"></b>（北京时间）私聊推送</p>
       <p id="daily">绑定后可查看推送结果</p></div>
     </div>
     <div role="alert" id="issue" class="message"></div>
+    <form id="schedule" class="card" autocomplete="off">
+      <div class="scheduleRow">
+        <div>
+          <label for="pushTime">每日推送时间（北京时间）</label>
+          <p class="hint" id="scheduleHelp">保存后无需重连。如果今天已尝试推送或新时间已过，明天起按新时间推送。</p>
+        </div>
+        <div class="scheduleControls">
+          <input type="time" id="pushTime" step="60" required aria-describedby="scheduleHelp">
+          <button id="saveTime" class="primary" type="submit">保存时间</button>
+        </div>
+      </div>
+      <div id="scheduleInfo" role="status" class="message"></div>
+    </form>
     <section class="card" id="records">
       <div class="title">
         <div><h2>消息记录</h2><p class="hint">收录和修改时间均为北京时间，按收录日期筛选。服务期间一直保留，直到你删除。</p></div>
@@ -71,7 +84,7 @@
         </form>
         <p id="archiveInfo" role="status" class="message"></p>
         <div id="resultArea" hidden>
-          <p id="classificationHint" class="hint" hidden>新收录的文字会自动分类。可勾选旧记录或未分类的文字，点「AI 分类」重试。分类和优先级仅供参考。</p>
+          <p id="classificationHint" class="hint" hidden>新收录的文字会自动分类，建议优先级仅供参考。旧记录也可勾选后点「AI 分类」。重新分类会替换所选记录的分类和优先级，包括你手动确认过的结果。</p>
           <div class="selection">
             <label class="check"><input id="choosePage" type="checkbox">全选本页</label>
             <span id="recordTotal"></span>
@@ -111,7 +124,7 @@
         <section class="card">
           <h2>私聊绑定</h2><p id="bindingHelp">请先填写机器人设置，连接后在 QQ 中私聊机器人。</p>
           <div id="consentPanel" hidden>
-            <p class="hint">为本人归档、查询和每晚 21 点推送，服务器会加密保存绑定标识和收录文字，记录收录与修改时间，直到你删除或终止服务。消息编号保留 7 天用于去重。</p>
+            <p class="hint">为本人归档、查询和每日定时推送，服务器会加密保存绑定标识和收录文字，记录收录与修改时间，直到你删除或终止服务。消息编号保留 7 天用于去重。</p>
             <p class="hint">AI 需另外启用。启用后，服务器会将新收录的文字和收到的原图发给 OpenAI。归档时保存从图片提取的文字、分类和任务建议优先级，不保存原图。仅提交有权处理的内容，发送前请手动遮盖隐私信息。</p>
             <label class="check"><input type="checkbox" id="acceptBinding">我已了解并同意上述用途和保存方式</label>
           </div>
@@ -125,9 +138,8 @@
             <dt>群列表</dt><dd>查看群名（科目）和序号</dd>
             <dt>切换 1</dt><dd>连续收录到第一个科目。启用 AI 后也可发图</dd>
             <dt>退出</dt><dd>取消当前科目，普通消息不再自动保存。AI 对话会继续</dd>
-            <dt>汇总</dt><dd>查看近 24 小时的重点</dd>
-            <dt>任务 / 信息</dt><dd>分类查询，加序号可指定群</dd>
-            <dt>日报</dt><dd>查看最近一期晚报</dd>
+            <dt>汇总 / 任务 / 信息</dt><dd>查看全部保留记录，可按群查询。内容多时发「下一页」或「任务 1 第2页」翻页</dd>
+            <dt>日报</dt><dd>查看最近一期简报</dd>
             <dt>使用AI</dt><dd>用全部保留文字连续提问，也可发图、新增或修改记录</dd>
             <dt>确认保存</dt><dd>核对预览后单独发送，放弃请发「取消」</dd>
             <dt>关闭 / 结束</dt><dd>结束 AI 对话，清空问答和待确认预览</dd>
@@ -150,7 +162,7 @@
         <details>
           <summary>指令识别和摘要会发送哪些数据？</summary>
           <p class="hint">遇到像指令但未匹配预设用法的单行文字，助手会把这行文字、可选群序号和历史查询范围发给 OpenAI。摘要模型会尝试匹配已有指令，偏差过大时提示你重新输入。</p>
-          <p class="hint">自动分类、手动分类、摘要和晚报会向 OpenAI 提交相关文字、群序号和收录时间。较长历史会分批调用。摘要失败时自动使用规则摘要。网页只连接管理台，AI 回复经过服务器过滤和标注再发送。</p>
+          <p class="hint">自动分类、手动分类、摘要和日报会向 OpenAI 提交相关文字、群序号和收录时间。较长历史会分批调用。摘要失败时自动使用规则摘要。网页只连接管理台，AI 回复经过服务器过滤和标注再发送。</p>
         </details>
         <p class="hint caution"><a href="https://rule.tencent.com/rule/202603270003" target="_blank" rel="noopener noreferrer">腾讯安全使用须知 ↗</a> 涉及模型备案与数据授权。列表中的模型尚未核实是否符合这些要求，能否调用也取决于你的 OpenAI 项目权限。确认适用规则、第三方处理条款及授权前，请保持关闭。</p>
       </div>
@@ -160,7 +172,7 @@
           <button id="resetModels" type="button">恢复推荐组合</button>
         </div>
         <select id="summaryModel" aria-describedby="summaryHelp" required></select>
-        <p id="summaryHelp" class="hint">识别指令、提取图片文字、分类并建议优先级、生成摘要和晚报</p>
+        <p id="summaryHelp" class="hint">识别指令、提取图片文字、分类并建议优先级、生成摘要和日报</p>
         <label for="chatModel">对话模型</label>
         <select id="chatModel" aria-describedby="chatHelp" required></select>
         <p id="chatHelp" class="hint">发「使用AI」后可连续追问、发图提问或新增和修改任务及信息。对话本身不归档，变更记录须核对预览并单独发「确认保存」。</p>

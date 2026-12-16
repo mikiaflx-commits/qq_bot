@@ -69,6 +69,8 @@ test('多次提交后才按需整理，按优先级和群显示，筛掉缺乏�
   assert.doesNotMatch(await f.post('信息'),/提交申请|合唱/);
   assert.equal(f.calls.length,1);
   assert.doesNotMatch(await f.post('任务 1'),/例会|合唱/);
+  assert.equal(f.calls.length,1);
+  assert.doesNotMatch(await f.post('汇总 1'),/例会|合唱/);
   assert.equal(f.calls.length,2);
   assert.doesNotMatch(f.calls[1].body.input,/例会|合唱/);
   f.clock+=16*60000;
@@ -76,11 +78,27 @@ test('多次提交后才按需整理，按优先级和群显示，筛掉缺乏�
   assert.equal(f.calls.length,3);
 });
 
+test('手动汇总逐页整理，遗漏来源时展示整页记录，翻页只提交下一页的原文',async t=>{
+  const f=fixture(t,()=>summary({...info,summary:'只概括一条',sources:[1]}));
+  await f.post(f.pin);
+  f.clock-=180*DAY;
+  await f.post('【课程群】'+Array.from({length:13},(_,i)=>'材料'+i+'号').join('\n'));
+  f.clock+=180*DAY;
+  const first=await f.post('汇总');
+  assert.equal(JSON.parse(f.calls[0].body.input).messages.length,10);
+  assert.match(first,/材料12号[\s\S]*材料3号[\s\S]*下一页/);
+  assert.doesNotMatch(first,/材料2号|只概括一条/);
+  const second=await f.post('下一页');
+  assert.deepEqual(JSON.parse(f.calls[1].body.input).messages.map(m=>m.text),['材料0号','材料1号','材料2号']);
+  assert.match(second,/材料2号[\s\S]*材料0号[\s\S]*上一页/);
+  assert.doesNotMatch(second,/材料3号|只概括一条/);
+});
+
 test('相同请求并发时复用结果，等待期间的提交不会丢失，21 点只推送一次',async t=>{
   const gate=Promise.withResolvers();
   const f=fixture(t,async()=>{await gate.promise;return summary(task);});
   await f.collect();
-  const a=f.post('汇总'),b=f.post('任务');
+  const a=f.post('汇总'),b=f.post('总结');
   await f.post('【课程群】新增内容');
   assert.equal(f.calls.length,1);
   gate.resolve();
@@ -138,7 +156,9 @@ test('对话携带摘录和前文，按先后回答，问答不写入消息，�
   assert.doesNotMatch(JSON.stringify(input),/课程群|123456|sk-test|13900000001/);
   assert.doesNotMatch(JSON.stringify(f.state),/半小时|怎么安排|先完成/);
   assert.equal(f.state.rows.length,3);
-  await f.post('任务');
+  assert.match(await f.post('任务'),/请提交申请/);
+  assert.equal(f.calls.length,2);
+  assert.match(await f.post('汇总 我刚才的建议'),/先完成/);
   assert.equal(f.calls.length,3);
   assert.match(await f.post('关闭'),/清空本次问答上下文.*恢复群消息收录/);
   assert.equal(f.state.chatActive,false);

@@ -104,3 +104,52 @@ test('最多处理 300 条记录，保留 write 接口及每条记录的顺序',
   assert.throws(()=>a.selected(oversized),{code:400});
   assert.throws(()=>a.applyLabels(oversized.map(info)),{code:400});
 });
+
+test('自动或手动分类晚于确认修改返回时整批拒绝，按最新记录重试仍可成功',t=>{
+  const {a,reopen,input}=setup(t);
+  const {added}=a.commit(input);
+  const [x,y,z]=added.map(i=>i.id);
+  const b=reopen(),{at,text,group}=added[0];
+  const edit={action:'edit',id:x,group,text,kind:'任务',priority:'高',
+    expected:{at,text,kind:'未分类',priority:''}};
+  b.applyChanges([edit],3000);
+  assert.throws(()=>a.applyLabels([task(y),info(x),task(z)],added),{code:409});
+  assert.equal(b.list({kind:'未分类'}).total,2);
+  assert.equal(b.list({kind:'任务'}).items[0].priority,'高');
+  const pending=a.selected([x,y]);
+  b.applyChanges([{...edit,priority:'低',expected:{at,text,kind:'任务',priority:'高'}}],4000);
+  assert.throws(()=>a.applyLabels([info(y),task(x)],pending),{code:409});
+  const current=reopen();
+  assert.equal(current.list({kind:'任务'}).items[0].priority,'低');
+  assert.equal(current.list({kind:'未分类'}).total,2);
+  const latest=current.selected([x,y]);
+  assert.deepEqual(Reflect.ownKeys(latest[0]).sort(),['at','group','id','text']);
+  assert.equal(a.applyLabels([info(y),task(x)],latest),2);
+  assert.equal(current.list({kind:'任务'}).items[0].priority,'高');
+  assert.equal(current.list({kind:'信息'}).items[0].id,y);
+});
+
+test('批量分类必须匹配原选择，禁止错号、重复使用旧快照或未经读取的输入',t=>{
+  const {a,input}=setup(t);
+  const {added}=a.commit(input);
+  const [x,y,z]=added.map(i=>i.id);
+  const selected=a.selected([x,y]);
+  assert.throws(()=>a.applyLabels([task(y),info(z)],selected),{code:409});
+  assert.throws(()=>a.applyLabels([task(y),info(x)],structuredClone(selected)),{code:409});
+  assert.equal(a.list({kind:'未分类'}).total,3);
+  assert.equal(a.applyLabels([task(y),info(x)],selected),2);
+  assert.throws(()=>a.applyLabels([task(x),info(y)],selected),{code:409});
+  assert.equal(a.list({kind:'任务'}).items[0].id,y);
+});
+
+test('分类完成时核对密文实际内容，静默还原分类会使整批回滚',t=>{
+  const {a,input,file}=setup(t);
+  const {added}=a.commit(input);
+  const db=new DatabaseSync(file);
+  try {
+    db.exec('CREATE TRIGGER restore AFTER UPDATE ON entries WHEN NEW.seq=2 BEGIN '+
+      'UPDATE entries SET wrapped=OLD.wrapped,payload=OLD.payload WHERE id=OLD.id; END');
+  } finally {db.close();}
+  assert.throws(()=>a.applyLabels(added.map(e=>task(e.id)),added),{code:409});
+  assert.equal(a.list({kind:'未分类'}).total,3);
+});

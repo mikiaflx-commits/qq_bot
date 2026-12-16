@@ -74,7 +74,7 @@ export function dashboard(control,passFile) {
         auth.lookup(req);
         return reply(200,await control.update(action,body));
       }
-      if (!['save','start','stop','ai'].includes(action)) return reply(404,{});
+      if (!['save','start','stop','ai','schedule'].includes(action)) return reply(404,{});
       return reply(200,await control.update(action,body));
     } catch (e) {
       if (e instanceof Problem || e instanceof ArchiveError) return reply(e.code,{error:e.message});

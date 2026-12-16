@@ -118,7 +118,7 @@ internal sealed class DigestWindow : Form {
         Caption(right,"切换 1",21,302,90,25,10,Accent,true);
         Caption(right,"选择第一个群，再粘贴文字",115,302,250,25,9.5f,Dim);
         Caption(right,"汇总",21,332,90,25,10,Accent,true);
-        Caption(right,"查看近 24 小时的重点",115,332,250,25,9.5f,Dim);
+        Caption(right,"查看本机保留的全部摘录",115,332,250,25,9.5f,Dim);
         Caption(right,"日报",21,362,90,25,10,Accent,true);
         Caption(right,"查看最近一期晚报",115,362,250,25,9.5f,Dim);
 

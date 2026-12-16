@@ -107,7 +107,7 @@ test('官方 SDK 与本地模拟网关完成绑定、提交、私聊查询和主
   assert.equal(requests.length,1);
   assert.match(requests[0].input[0].content,/提交作业/);
   assert.equal(posts[5].body.msg_id,'6');
-  assert.equal(posts[5].body.content,'【AI 生成】\n先做作业。');
+  assert.equal(posts[5].body.content,'【AI 生成】本轮未写入记录\n先做作业。');
   message('7','关闭');
   await until(()=>posts.length===7,'end chat');
   assert.match(posts[6].body.content,/恢复群消息收录/);

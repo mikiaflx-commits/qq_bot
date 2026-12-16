@@ -127,3 +127,71 @@ test('限制 1 至 5 项、文字 600 UTF16 单位，拒绝重复编号、非法
   assert.deepEqual(a.loadRows()[0].items[0],{kind:'信息',priority:'',text,rank:3,editedAt:at});
   assert.equal(a.list({kind:'任务'}).total,5);
 });
+
+test('只改优先级后重启，聊天与归档均能读回全部历史中的高、中、低任务',t=>{
+  const {a,reopen,edits:[one,two],state}=setup(t);
+  const high={...two,text:two.expected.text};
+  const low={...one,text:one.expected.text,priority:'低'};
+  const middle={...add,text:'安排会场',kind:'任务',priority:'中'};
+  assert.equal(a.applyChanges([high,low,middle],at),3);
+  const later=at+10*86400000;
+  a.commit({...state,rows:[{at:later,group:'甲组',items:Array.from({length:305},(_,n)=>({text:'普通消息'+n}))}]});
+  // 模拟后续的绑定、去重等状态同步，不允许把已提交的修改或新增消息覆盖回旧值。
+  a.write(state);
+  const b=reopen(),all=b.loadChatRows();
+  assert.equal(all.flatMap(row=>row.items).length,308);
+  assert.deepEqual(all[0].items.map(i=>[i.id,i.text,i.kind,i.priority,i.editedAt]),[
+    [one.id,one.expected.text,'任务','低',at],[two.id,two.expected.text,'任务','高',at]
+  ]);
+  assert.equal(all[0].at,1000);
+  assert.equal(all[1].at,at);
+  assert.equal(all[1].items[0].priority,'中');
+  assert.deepEqual(b.loadRows().flatMap(r=>r.items).slice(0,3).map(i=>i.priority),['低','高','中']);
+  assert.deepEqual(b.loadChatRows(later-86400000,later+1),all.slice(2));
+  const saved=b.list({kind:'任务'});
+  assert.equal(saved.total,3);
+  assert.deepEqual(saved.items.map(i=>i.priority),['中','高','低']);
+  assert.equal(saved.items[1].stamp,'1970-01-01 08:00:01');
+  assert.equal(saved.items[1].editedStamp,'2026-12-15 00:05:06');
+  assert.equal(b.list({page:13}).items.at(-1).id,one.id);
+});
+
+test('确认保存逐条解密核对最终写入，插入被忽略或密文被还原时回滚整批',t=>{
+  const {a,file,edits:[one],snapshot}=setup(t);
+  const before=snapshot();
+  for(const trigger of [
+    'BEFORE INSERT ON entries BEGIN SELECT RAISE(IGNORE); END',
+    'AFTER UPDATE ON entries BEGIN UPDATE entries SET wrapped=OLD.wrapped,payload=OLD.payload WHERE id=OLD.id; END',
+    'AFTER INSERT ON entries BEGIN DELETE FROM entries WHERE seq=1; END'
+  ]) {
+    const db=new DatabaseSync(file);
+    try {db.exec('DROP TRIGGER IF EXISTS interfere; CREATE TRIGGER interfere '+trigger);}
+    finally {db.close();}
+    assert.throws(()=>a.applyChanges([one,add],at),{code:409});
+    assert.deepEqual(snapshot(),before);
+  }
+});
+
+test('原任务超过 600 字时只允许单改优先级，正文最长 24000 字且必须与数据库完全一致',t=>{
+  const {a,reopen,state,snapshot}=setup(t);
+  const items=[601,24000,24001].map(size=>({text:'甲'.repeat(size-1)+'尾',rank:1,kind:'任务',priority:'中'}));
+  const {added}=a.commit({...state,rows:[{at:5000,group:'丙组',items}]});
+  const [short,long,oversize]=added.map(({id,group,text,at})=>({
+    id,group,text,action:'edit',kind:'任务',priority:'低',expected:{at,text,kind:'任务',priority:'中'}
+  }));
+  const before=snapshot();
+  for(const bad of [
+    oversize,{...short,priority:'中'},{...short,text:short.text+'字'},
+    {...short,kind:'信息',priority:''},{...short,expected:{...short.expected,kind:'信息',priority:''}},
+    {...add,text:short.text,kind:'任务',priority:'高'}
+  ])assert.throws(()=>a.applyChanges([add,bad],at),{code:400});
+  const altered=long.text.slice(0,-1)+'改';
+  assert.throws(()=>a.applyChanges([{...long,text:altered,expected:{...long.expected,text:altered}}],at),{code:409});
+  assert.deepEqual(snapshot(),before);
+  assert.equal(a.applyChanges([short,{...long,priority:'高'}],at),2);
+  const saved=reopen().loadChatRows(5000,5001)[0];
+  assert.deepEqual(saved.items.slice(0,2).map(i=>[i.id,i.text,i.priority,i.editedAt]),
+    [[short.id,short.text,'低',at],[long.id,long.text,'高',at]]);
+  assert.equal(saved.items[2].priority,'中');
+  assert.equal(saved.at,5000);
+});

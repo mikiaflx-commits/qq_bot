@@ -260,7 +260,7 @@ test('自然语言指令只自动执行可验证查询，低置信度提示重�
   });
   await f.post('请提交表格');
   assert.match(await f.post('查看课业的任务'),/AI 识别为“任务 1”[\s\S]*提交表格/);
-  assert.equal(f.requests.length,2);
+  assert.deepEqual(f.requests.map(r=>r.text.format.name),['command_intent']);
   prediction={intent:'任务',group:0,period:0,confidence:.51};
   assert.match(await f.post('帮我看看今天要做什么'),/重新输入/);
   prediction={...prediction,intent:'使用AI',confidence:.98};
@@ -270,7 +270,7 @@ test('自然语言指令只自动执行可验证查询，低置信度提示重�
   assert.equal(f.list().total,1);
   assert.match(await f.post('【课业】打开 AI 模式'),/已收录/);
   assert.equal(f.list().items[0].text,'打开 AI 模式');
-  assert.equal(f.requests.length,4);
+  assert.equal(f.requests.length,3);
 });
 
 const photos=[{content_type:'image/png',url:'https://multimedia.nt.qq.com.cn/download?sign=sensitive'}];
@@ -369,6 +369,93 @@ test('对话中关闭会中断尚未完成的图片下载，不提交图片也�
 const taskDraft={action:'add',source:0,group:1,text:'周五交报告',kind:'任务',priority:'高'};
 const noticeDraft={action:'add',source:0,group:1,text:'教室改到东楼',kind:'信息',priority:'无'};
 const plan=(...changes)=>response(JSON.stringify({changes,needsDetails:false,reply:''}));
+test('QQ 和网页共用持久化分类，摘要模型报中不能覆盖已保存的高，即使有新的低优先级记录',async t=>{
+  const f=await running(t,()=>response(JSON.stringify({items:[
+    {kind:'任务',priority:'中',reason:'误判',summary:'误报中优先级',deadline:'',sources:[1]}
+  ],more:false})));
+  f.labels=()=>response(JSON.stringify({labels:['高','中','低'].map((priority,i)=>({index:i+1,kind:'任务',priority})).reverse()}));
+  await f.post('今晚必须提交实验报告\n本月阅读计划\n有空再做练习');
+  const {data}=f.labelRequests[0];
+  assert.match(data.instructions,/硬性截止.*为高.*为中.*为低/);
+  assert.match(JSON.parse(data.input).now,/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/);
+  assert.deepEqual(f.list().items.map(x=>x.priority),['低','中','高']);
+  const tasks=await f.post('任务');
+  assert.match(tasks,/任务 · 高\n今晚必须提交实验报告[\s\S]*任务 · 中\n本月阅读计划[\s\S]*任务 · 低\n有空再做练习/);
+  assert.doesNotMatch(await f.post('信息'),/实验报告|阅读计划|做练习/);
+  assert.equal(f.requests.length,0);
+  const summary=await f.post('汇总');
+  assert.match(summary,/任务 · 高\n今晚必须提交实验报告/);
+  assert.doesNotMatch(summary,/误报|误判/);
+  assert.equal(f.requests.length,1);
+  assert.equal(await f.post('任务'),tasks);
+  const {items,erased}=f.list();
+  await f.control.manage('classify',{appId,ids:items.map(i=>i.id),erased,revision:f.control.status().revision});
+  assert.deepEqual(JSON.parse(f.labelRequests[1].data.input).messages.map(m=>m.text),items.map(i=>i.text).reverse());
+  assert.equal(await f.post('任务'),tasks);
+});
+
+test('明确调高或降低时按用户要求保留长正文，确认后回执、网页、QQ 和下一次追问的等级一致',async t=>{
+  const text='提交实验报告'+'长'.repeat(720)+'保留结尾';
+  const f=await running(t,body=>{
+    if(body.text?.format.name!=='archive_plan')return response('建议先做实验。');
+    const raw=JSON.stringify({changes:[{...taskDraft,action:'edit',source:1,priority:'中',text:'误改正文'}],
+      reply:'已帮你修改',needsDetails:false});
+    return Response.json({status:'completed',output:[{type:'message',content:[
+      {type:'output_text',text:raw.slice(0,12)},{type:'output_text',text:raw.slice(12)}]}]});
+  });
+  f.labels=()=>response('{"labels":[{"index":1,"kind":"任务","priority":"中"}]}');
+  await f.post(text);
+  const original=f.list().items[0];
+  await f.post('使用AI');
+  for(const [question,level] of [['把实验报告优先级改到高','高'],['降低实验报告的优先级','低']]){
+    const preview=await f.post(question);
+    assert.match(preview,new RegExp('尚未保存[\\s\\S]+新 · 任务 · '+level+'优先级.*正文不变'));
+    assert.doesNotMatch(preview,/已帮你修改|误改正文/);
+    assert.notEqual(f.list().items[0].priority,level);
+    assert.match(await f.post('确认保存'),new RegExp('已保存 1 条[\\s\\S]*任务 · '+level+'优先级.*实验报告'));
+    const fresh=f.list().items[0];
+    assert.deepEqual([fresh.priority,fresh.id,fresh.text],[level,original.id,text]);
+    const calls=f.requests.length;
+    assert.match(await f.post('任务 1'),new RegExp('任务 · '+level+'（1/2）'));
+    assert.equal(f.requests.length,calls);
+    await f.post('先做什么？');
+    assert.equal(JSON.parse(f.requests.at(-1).input[0].content).messages[0].priority,level);
+  }
+  await f.post('关闭');
+  assert.match(await f.post('任务'),/任务 · 低（1\/2）\n提交实验报告[\s\S]*保留结尾/);
+  assert.equal(f.labelRequests.length,1);
+});
+
+test('普通对话、缺少变更和要求澄清时不能伪称已保存，未确认不落库',async t=>{
+  let detail=false;
+  const fake='已将实验报告优先级调整为高，保存成功。';
+  const f=await running(t,body=>body.text?.format.name==='archive_plan'?
+    response(JSON.stringify({reply:fake,changes:[],needsDetails:detail})):response(fake));
+  await f.post('实验报告通知');
+  const before=f.list().items;
+  await f.post('使用AI');
+  for(const question of ['现在是什么级别？','别调整优先级','把报告改成任务','把优先级调高']){
+    detail=question.endsWith('调高');
+    const reply=await f.post(question);
+    assert.match(reply,/本轮未写入记录/);
+    assert.doesNotMatch(reply,/保存成功|已将实验报告/);
+    assert.match(await f.post('确认保存'),/没有有效/);
+    assert.deepEqual(f.list().items,before);
+  }
+  assert.deepEqual(f.requests.map(r=>r.text?.format.name),[undefined,undefined,'archive_plan','archive_plan']);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1).input),/已将实验报告/);
+});
+
+test('只改正文时任务保留后台已有等级，“高数”不表示高优先级',async t=>{
+  const f=await running(t,()=>plan({...taskDraft,action:'edit',source:1,priority:'高',text:'高数第二章'}));
+  f.labels=()=>response('{"labels":[{"index":1,"kind":"任务","priority":"低"}]}');
+  await f.post('做练习');
+  await f.post('使用AI');
+  assert.match(await f.post('把做练习改为高数第二章'),/新 · 任务 · 低优先级.*高数第二章/);
+  assert.match(await f.post('确认保存'),/低优先级/);
+  assert.equal(f.list().items[0].priority,'低');
+});
+
 test('对话可按要求批量新增，确认前零写入，帮助不影响草稿，确认后可查询且不重复保存',async t=>{
   const f=await running(t,body=>body.text?.format.name==='archive_plan'?plan(taskDraft,noticeDraft):response('先做报告'));
   await f.post('使用AI');

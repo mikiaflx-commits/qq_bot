@@ -1,10 +1,10 @@
 import {QQBot} from '@tencent-connect/qqbot-nodejs';
 import {createAssistant} from './assistant.mjs';
 
-export function connect({bot, groups, store, notice, now, signal, getAI}) {
+export function connect({bot, groups, store, notice, now, signal, getAI, getSchedule}) {
   let online = false;
   const assistant = createAssistant({
-    groups, store, now, notice, getAI,
+    groups, store, now, notice, getAI, getSchedule,
     send: async (target, content) => {
       signal?.throwIfAborted();
       if (target.scope !== 'c2c' || !target.targetId) throw new Error('private only');
