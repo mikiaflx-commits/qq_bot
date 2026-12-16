@@ -1,5 +1,6 @@
 import {DatabaseSync} from 'node:sqlite';
 import {createCipheriv,createDecipheriv,randomBytes} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
 import {join} from 'node:path';
 import {existsSync,openSync,writeSync,closeSync,fsyncSync,fstatSync,unlinkSync,chmodSync,lstatSync} from 'node:fs';
 import {vault} from './vault.mjs';
@@ -30,7 +31,8 @@ function transaction(db,fn) {
     db.exec('COMMIT');
     return result;
   } catch(err) {
-    if(db.isTransaction)db.exec('ROLLBACK');
+    // 部分 Node 22 版本没有 isTransaction。SQLite 也可能已自动回滚，保留原始错误。
+    if(db.isTransaction!==false)try {db.exec('ROLLBACK');} catch {}
     throw err;
   }
 }
@@ -57,6 +59,19 @@ const id=()=>randomBytes(16).toString('hex');
 const pageSize=25;
 const invalid=()=>{throw new ArchiveError(400,'请检查筛选条件或所选记录。');};
 const stale=()=>{throw new ArchiveError(409,'所选记录已变化，本次未更新。请刷新后重新选择。');};
+// 每次重写都会生成新的随机 IV。仅在进程内关联读取版本，不向 AI、网页或数据库增加字段。
+const versions=new WeakMap();
+const versionOf=payload=>Buffer.from(payload.subarray(0,12)).toString('hex');
+function forClassification({id,at,group,item,version}) {
+  const entry={id,at,group,text:item.text};
+  versions.set(entry,version);
+  return entry;
+}
+function verifyWrites(read,written) {
+  // 整批写完后再逐条解密复核，确认最后一次写入没有影响此前的记录。
+  for(const entry of written)if(!isDeepStrictEqual(read(entry.id),entry))stale();
+  return written.length;
+}
 function checkIds(ids,max=300) {
   if(!Array.isArray(ids) || !ids.length || ids.length>max || new Set(ids).size!==ids.length)invalid();
   for(const token of ids)if(typeof token!=='string' || !/^[a-f0-9]{32}$/.test(token))invalid();
@@ -73,8 +88,11 @@ function checkChanges(changes,at) {
   for(const change of changes) {
     if(!change || typeof change!=='object' || Array.isArray(change))invalid();
     const {action,group,kind,text,priority,expected}=change;
+    // 允许对原有长任务只改优先级。写入事务仍会逐字复核数据库里的旧正文和标签。
+    const priorityOnly=action==='edit' && kind==='任务' && expected?.kind==='任务' &&
+      text===expected.text && priority!==expected.priority;
     if(typeof group!=='string' || !group || group.length>24 || group!==group.trim() || /[【】\r\n]/.test(group) ||
-       typeof text!=='string' || !text.trim() || text.length>600 || !validLabel(kind,priority))invalid();
+       typeof text!=='string' || !text.trim() || text.length>(priorityOnly?24000:600) || !validLabel(kind,priority))invalid();
     if(action==='add') {
       if('id' in change || 'expected' in change)invalid();
     } else if(action==='edit') {
@@ -129,7 +147,7 @@ export function archive(root,appId,master) {
     return token=>{
       const row=find.get(token);
       if(!row)stale();
-      return decode(row);
+      return {...decode(row),version:versionOf(row.payload)};
     };
   }
   function getState(db) {
@@ -141,8 +159,8 @@ export function archive(root,appId,master) {
     return (at,batch,group,item)=>{
       const token=id();
       const {wrapped,payload}=encode({id:token,at,batch,group,item});
-      insert.run(token,at,batch,wrapped,payload);
-      return token;
+      if(insert.run(token,at,batch,wrapped,payload).changes!==1)stale();
+      return {id:token,at,batch,group,item,version:versionOf(payload)};
     };
   }
   function updater(db) {
@@ -150,6 +168,7 @@ export function archive(root,appId,master) {
     return (entry,item)=>{
       const {wrapped,payload}=encode({...entry,item});
       if(update.run(wrapped,payload,entry.id).changes!==1)stale();
+      return {...entry,item,version:versionOf(payload)};
     };
   }
   function save(db,state,added) {
@@ -157,8 +176,8 @@ export function archive(root,appId,master) {
     for(const row of state.rows) {
       const batch=id();
       for(const item of row.items) {
-        const token=insert(row.at,batch,row.group,item);
-        added?.push({id:token,at:row.at,group:row.group,text:item.text});
+        const inserted=insert(row.at,batch,row.group,item);
+        added?.push(forClassification(inserted));
       }
     }
     // 单独存储绑定、去重编号等状态。异步回复完成时不能写回旧消息。
@@ -209,31 +228,42 @@ export function archive(root,appId,master) {
       const next=use(db=>transaction(db,()=>save(db,state,added)));
       return {state:next,added};
     },
-    selected(ids) {
+    selected(ids,{chronological=false}={}) {
       checkIds(ids);
       if(!existsSync(file))stale();
       return use(db=>{
-        const read=lookup(db);
-        return ids.map(token=>{
-          const {id,at,group,item}=read(token);
-          return {id,at,group,text:item.text};
-        });
+        // 网页从新到旧展示。同一次提交的各行收录时间相等，分类时也要按原顺序处理更正。
+        const params=ids.map(()=>'?').join(',');
+        const rows=db.prepare('SELECT * FROM entries WHERE id IN ('+params+') ORDER BY at,seq').all(...ids);
+        if(rows.length!==ids.length)stale();
+        const entries=rows.map(row=>forClassification({...decode(row),version:versionOf(row.payload)}));
+        if(chronological)return entries;
+        const byId=new Map(entries.map(item=>[item.id,item]));
+        return ids.map(token=>byId.get(token));
       });
     },
-    applyLabels(labels) {
+    applyLabels(labels,entries) {
       if(!Array.isArray(labels) || labels.length>300)invalid();
       checkIds(labels.map(label=>label?.id));
       for(const {kind,priority} of labels)if(!validLabel(kind,priority))invalid();
+      // 异步分类传入发起时的记录对象，模型可打乱返回顺序，但不能跨记录或覆盖之后的修改。
+      let expected;
+      if(entries!==undefined) {
+        if(!Array.isArray(entries) || entries.length!==labels.length)invalid();
+        checkIds(entries.map(entry=>entry?.id));
+        expected=new Map(entries.map(entry=>[entry.id,versions.get(entry)]));
+      }
       if(!existsSync(file))stale();
       // 只在事务里读取仍存在的原记录，用新密钥就地更新。任何一行失效则整批回滚。
       return use(db=>transaction(db,()=>{
         const read=lookup(db);
-        const update=updater(db);
+        const update=updater(db),written=[];
         for(const {id,kind,priority} of labels) {
           const entry=read(id);
-          update(entry,{...entry.item,kind,priority});
+          if(expected && expected.get(id)!==entry.version)stale();
+          written.push(update(entry,{...entry.item,kind,priority}));
         }
-        return labels.length;
+        return verifyWrites(read,written);
       }));
     },
     loadRows:(begin,end)=>readRows(begin,end),
@@ -243,19 +273,19 @@ export function archive(root,appId,master) {
       if(!existsSync(file))stale();
       // 在同一写事务里复核用户确认时看到的原文与分类。只操作记录，不覆盖绑定或去重状态。
       return use(db=>transaction(db,()=>{
-        const read=lookup(db),insert=inserter(db),update=updater(db);
+        const read=lookup(db),insert=inserter(db),update=updater(db),written=[];
         for(const {action,id:token,group,text,kind,priority,expected} of changes) {
           const item={text,kind,priority,rank:kind==='任务'?1:3};
           if(action==='add') {
-            insert(at,id(),group,item);
+            written.push(insert(at,id(),group,item));
             continue;
           }
           const entry=read(token);
           if(entry.group!==group || entry.at!==expected.at || entry.item.text!==expected.text ||
              (entry.item.kind??'未分类')!==expected.kind || (entry.item.priority??'')!==expected.priority)stale();
-          update(entry,{...item,editedAt:at});
+          written.push(update(entry,{...item,editedAt:at}));
         }
-        return changes.length;
+        return verifyWrites(read,written);
       }));
     },
     list({page=1,query='',group='',from='',to='',kind=''}) {

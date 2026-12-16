@@ -7,6 +7,7 @@ import {connect, newBot} from './bridge.mjs';
 import {createAnalyzer,aiModels,defaultSummaryModel,defaultChatModel,supportedModel} from './openai-digest.mjs';
 import {archive} from './archive.mjs';
 import {blocked,mask} from './protection.mjs';
+import {defaultPushTime,validPushTime} from './digest.mjs';
 
 export class Problem extends Error {
   constructor(code, message) { super(message); this.code = code; }
@@ -25,6 +26,7 @@ export function cloudControl(root, makeBot = newBot, makeAnalyzer = createAnalyz
   }
   const settings = vault(dir,'0000',key);
   let cfg = settings.read() ?? {revision:0, enabled:false, appId:'', appSecret:'', groups:[]};
+  const getSchedule=()=>({pushTime:cfg.pushTime??defaultPushTime,changedAt:cfg.pushTimeChangedAt??0});
   const getModels=()=>({
     summaryModel:cfg.summaryModel??defaultSummaryModel,
     chatModel:cfg.chatModel??defaultChatModel
@@ -59,8 +61,9 @@ export function cloudControl(root, makeBot = newBot, makeAnalyzer = createAnalyz
       if(ai!==analyzer || ai.signal?.aborted || erased!==before || busy)
         throw new Problem(409,'记录或配置已变化，本次分类未写入。');
       if(!labels || labels.length!==entries.length)throw new Problem(502,'AI 暂未返回完整分类，原记录保留。请稍后重试。');
-      const updated=storage.applyLabels(labels);
-      changed++;
+      const updated=storage.applyLabels(labels,entries);
+      changed++;edits++;
+      ai.clearDigest?.();
       return {updated,changed,erased,tasks:labels.filter(l=>l.kind==='任务').length};
     } finally {
       for(const entry of entries)processing.delete(entry.id);
@@ -75,7 +78,7 @@ export function cloudControl(root, makeBot = newBot, makeAnalyzer = createAnalyz
     if(action==='classify') {
       if(appId!==cfg.appId || body.erased!==erased)throw new Problem(409,'只能分类当前机器人的有效记录，请刷新。');
       if(!Array.isArray(body.ids)||!body.ids.length||body.ids.length>25)throw new Problem(400,'请在当前页选择记录。');
-      return classify(storage,storage.selected(body.ids).sort((a,b)=>a.at-b.at));
+      return classify(storage,storage.selected(body.ids,{chronological:true}));
     }
     if(action!=='remove' || body.confirm!==true)throw new Problem(400,'请确认删除所选记录。');
     if(body.erased!==erased)throw new Problem(409,'其他设备已删除记录，请刷新后重新选择。');
@@ -85,7 +88,7 @@ export function cloudControl(root, makeBot = newBot, makeAnalyzer = createAnalyz
     return {removed,changed,erased};
   }
   const status = () => ({
-    appId:cfg.appId, groups:cfg.groups, revision:cfg.revision, enabled:cfg.enabled,
+    appId:cfg.appId, groups:cfg.groups, revision:cfg.revision, enabled:cfg.enabled, pushTime:getSchedule().pushTime,
     aiReady:!!cfg.aiKey, aiEnabled:!!(cfg.aiEnabled && cfg.aiKey), aiStatus,
     ...getModels(),aiModels,defaultSummaryModel,defaultChatModel,aiModel:getModels().summaryModel,
     archiveApps:[...new Set([cfg.appId,...known].filter(Boolean))],changed,erased,
@@ -145,7 +148,7 @@ export function cloudControl(root, makeBot = newBot, makeAnalyzer = createAnalyz
       };
       const getAI=()=>attempt===generation && !signaler.signal.aborted ? currentAI() : undefined;
       const bot=makeBot({appId:cfg.appId,appSecret:cfg.appSecret});
-      await connect({bot,groups:cfg.groups,store,notice,signal:signaler.signal,getAI});
+      await connect({bot,groups:cfg.groups,store,notice,signal:signaler.signal,getAI,getSchedule});
     })().catch(()=>{}).finally(()=>{
       if (attempt!==generation) return;
       signaler.abort();
@@ -174,6 +177,15 @@ export function cloudControl(root, makeBot = newBot, makeAnalyzer = createAnalyz
   async function update(action, values) {
     if (busy || values.revision!==cfg.revision) throw new Problem(409,'设置已变化，请刷新页面后再操作。');
     let next = {...cfg, revision:cfg.revision+1};
+    if(action==='schedule'){
+      if(!validPushTime(values.pushTime))throw new Problem(400,'请选择有效的北京时间（HH:mm）。');
+      if(values.pushTime===getSchedule().pushTime)return status();
+      next.pushTime=values.pushTime;
+      next.pushTimeChangedAt=Date.now();
+      settings.write(next);
+      cfg=next;
+      return status();
+    }
     if(action==='terminate') {
       const {appId}=values;
       if(!appId || appId!==cfg.appId && !known.has(appId) || values.confirm!==true ||
@@ -183,7 +195,7 @@ export function cloudControl(root, makeBot = newBot, makeAnalyzer = createAnalyz
         const storage=records(appId);
         if(appId===cfg.appId) {
           next={...next,enabled:false,appId:'',appSecret:'',groups:[],aiEnabled:false,aiKey:'',
-            summaryModel:defaultSummaryModel,chatModel:defaultChatModel};
+            summaryModel:defaultSummaryModel,chatModel:defaultChatModel,pushTime:defaultPushTime,pushTimeChangedAt:0};
           settings.write(next);
           await shutdown();
           cfg=next;

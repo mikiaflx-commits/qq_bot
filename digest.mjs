@@ -3,17 +3,27 @@ import {mask} from './protection.mjs';
 export const DAY = 86400000;
 const HOUR = 3600000;
 const BEIJING = 8 * HOUR;
+export const defaultPushTime = '21:00';
+export function validPushTime(time) {
+  return typeof time==='string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time);
+}
+export function dayStart(ms) {
+  return Math.floor((ms + BEIJING) / DAY) * DAY - BEIJING;
+}
 export function stamp(ms) {
   return new Date(ms + BEIJING).toISOString().slice(5, 16).replace('T', ' ');
 }
 export function fullStamp(ms) {
   return new Date(ms + BEIJING).toISOString().slice(0,19).replace('T',' ');
 }
-export function evening(ms) {
-  return Math.floor((ms + BEIJING) / DAY) * DAY - BEIJING + 21 * HOUR;
+export function evening(ms,pushTime=defaultPushTime) {
+  if(!validPushTime(pushTime))throw new RangeError('invalid push time');
+  const [hour,minute]=pushTime.split(':').map(Number);
+  return dayStart(ms) + hour * HOUR + minute * 60000;
 }
-export function latestCutoff(ms) {
-  return evening(ms) - (ms < evening(ms) ? DAY : 0);
+export function latestCutoff(ms,pushTime=defaultPushTime) {
+  const today=evening(ms,pushTime);
+  return ms<today ? today-DAY : today;
 }
 
 const categories = [

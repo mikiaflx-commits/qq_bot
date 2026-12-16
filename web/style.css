@@ -29,7 +29,7 @@ input:focus,textarea:focus,select:focus,button:focus-visible,a:focus-visible{out
 .sign .night{padding:38px 40px}
 .night .brand img{background:#8acabd42;border-radius:13px;padding:2px}
 .evening{margin-top:61px}
-.evening p{letter-spacing:.09em;font-weight:500}
+.evening p{letter-spacing:.09em;font-weight:500;margin-top:8px}
 .time{font-size:62px;line-height:1.2;letter-spacing:-.045em;font-weight:550;font-variant-numeric:tabular-nums}
 #signin{padding:55px 48px;display:flex;flex-direction:column;justify-content:center}
 #signin p{margin:10px 0}
@@ -75,7 +75,15 @@ small{margin:12px 0 0}
 #aiState.enabled{background:#daf4e7;color:#135c48}
 .check{display:flex;align-items:center;gap:10px;cursor:pointer;margin:12px 0 0;min-height:36px}
 input[type=checkbox]{width:18px;height:18px;flex:none;accent-color:var(--green);margin:0}
-#records{margin-bottom:20px}
+#schedule,#records{margin-bottom:20px}
+.scheduleRow,.scheduleControls{display:flex;align-items:center;gap:12px}
+.scheduleRow{justify-content:space-between}
+#schedule label{margin:0;font-size:16px}
+#scheduleHelp{margin-top:5px}
+.scheduleControls{flex:none}
+.scheduleControls button{white-space:nowrap}
+#pushTime{width:144px;min-width:0;min-height:44px;box-sizing:border-box;font-variant-numeric:tabular-nums}
+#scheduleInfo{margin-bottom:0}
 #records .title p{margin-top:4px}
 #showRecords{white-space:nowrap;flex-shrink:0}
 #filters{display:grid;grid-template-columns:1.4fr 1fr minmax(105px,.85fr) 148px 148px auto;gap:12px;align-items:end;margin-top:20px}
@@ -102,6 +110,7 @@ input[type=checkbox]{width:18px;height:18px;flex:none;accent-color:var(--green);
 #items [data-kind="信息"]{background:#e7f4fc;color:#235e83}
 #items [data-kind="任务"]{background:#def3ea;color:#11604d}
 #items [data-priority="高"]{background:#fff0dc;color:#8c4a11}
+#items [data-priority="低"]{background:#f0edfa;color:#605186}
 #items p{margin-top:6px;color:var(--ink);font-weight:400;white-space:pre-wrap}
 #retire{border-top:1px solid var(--border);margin-top:18px;padding-top:15px}
 #retire summary{font-size:13px;cursor:pointer;color:var(--muted)}
@@ -138,7 +147,10 @@ dialog::backdrop{background:#102f3780}
   .columns,.stack{grid-template-columns:1fr;gap:14px}
   #ai{margin-top:14px;gap:16px}
   #resetModels{min-height:40px}
-  #records{margin-bottom:14px}
+  #schedule,#records{margin-bottom:14px}
+  .scheduleRow{flex-direction:column;align-items:stretch}
+  #pushTime{flex:1;width:0}
+  #saveTime{padding:0 14px}
   #records .title{align-items:flex-start}
   #showRecords,.recordActions button{padding:0 10px;font-size:14px}
   #filters{grid-template-columns:1fr 1fr}

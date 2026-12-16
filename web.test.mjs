@@ -239,6 +239,106 @@ test('管理台两份草稿互不覆盖，AI 需显式开启，密钥在保存�
   assert.equal(el('apiKey').value,'');
 });
 
+test('北京时间可独立保存，轮询、保存推送时间及其他表单时保留各自草稿',async()=>{
+  const {el,document}=page();
+  const status={...modelDefaults,configured:true,enabled:true,appId:'123456',groups:['课程'],phase:'online',
+    binding:'bound',revision:7,aiEnabled:true,aiReady:true,aiStatus:'',chatActive:true};
+  const posts=[];
+  let poll;
+  async function fetch(path,opts){
+    if(opts.body){
+      const body=JSON.parse(opts.body);
+      posts.push({path,body});
+      status.revision++;
+      if(path==='/api/schedule')status.pushTime=body.pushTime;
+      if(path==='/api/save')status.groups=body.groups;
+      if(path==='/api/ai')status.chatModel=body.chatModel;
+    }
+    return Response.json(status);
+  }
+  runInNewContext(readFileSync(new URL('./web/ui.js',import.meta.url),'utf8'),{
+    document,fetch,AbortSignal,window:{addEventListener(){}},setInterval:fn=>{poll=fn;}
+  });
+  const save=async id=>{await el(id).onsubmit({preventDefault(){}});await setImmediate();};
+  await setImmediate();
+  assert.equal(el('savedPushTime').textContent,'21:00');
+  assert.equal(el('pushTime').value,'21:00');
+  status.pushTime='06:15';status.revision++;
+  poll();await setImmediate();
+  assert.equal(el('savedPushTime').textContent,'06:15');
+  assert.equal(el('pushTime').value,'06:15');
+  el('secret').value='draft';el('names').value='班会';el('config').oninput();
+  el('apiKey').value='draft';el('chatModel').value='gpt-6-luna';el('ai').oninput();
+  el('pushTime').value='00:00';el('schedule').oninput();
+  poll();await setImmediate();
+  assert.equal(el('pushTime').value,'00:00');
+  assert.equal(el('savedPushTime').textContent,'06:15');
+  await save('schedule');
+  assert.deepEqual(posts,[{path:'/api/schedule',body:{revision:8,pushTime:'00:00'}}]);
+  assert.equal(el('savedPushTime').textContent,'00:00');
+  assert.match(el('scheduleInfo').textContent,/已保存.*北京时间 00:00/);
+  assert.equal(el('chatActive').hidden,false);
+  assert.equal(el('secret').value,'draft');
+  assert.equal(el('names').value,'班会');
+  assert.equal(el('apiKey').value,'draft');
+  assert.equal(el('chatModel').value,'gpt-6-luna');
+  el('pushTime').value='23:59';el('pushTime').onchange();
+  await save('config');
+  await save('ai');
+  assert.equal(posts[1].body.revision,9);
+  assert.equal(posts[2].body.revision,10);
+  assert.equal(el('pushTime').value,'23:59');
+  assert.equal(el('savedPushTime').textContent,'00:00');
+  await save('schedule');
+  assert.deepEqual(posts.at(-1),{path:'/api/schedule',body:{revision:11,pushTime:'23:59'}});
+  assert.equal(el('savedPushTime').textContent,'23:59');
+  await save('schedule');
+  assert.equal(posts.length,4);
+});
+
+test('推送时间限制为 HH:mm，提交失败或有其他设备更改时不误报保存成功',async()=>{
+  const {el,document}=page();
+  const html=readFileSync(new URL('./web/index.html',import.meta.url),'utf8');
+  assert.match(html,/<input type="time" id="pushTime" step="60" required/);
+  assert.match(html,/今天已尝试推送.*新时间已过.*明天/);
+  assert.doesNotMatch(html,/21:00|21 点/);
+  const status={...modelDefaults,configured:false,enabled:false,appId:'',groups:[],phase:'new',binding:'',
+    revision:0,aiEnabled:false,aiReady:false,aiStatus:'',pushTime:'18:45'};
+  let poll,posts=0;
+  async function fetch(path){
+    if(path==='/api/schedule'){
+      posts++;
+      return Response.json({error:'设置已变化，请刷新。'},{status:409});
+    }
+    return Response.json(status);
+  }
+  runInNewContext(readFileSync(new URL('./web/ui.js',import.meta.url),'utf8'),{
+    document,fetch,AbortSignal,window:{addEventListener(){}},setInterval:fn=>{poll=fn;}
+  });
+  await setImmediate();
+  const save=async time=>{
+    el('pushTime').value=time;el('schedule').oninput();
+    await el('schedule').onsubmit({preventDefault(){}});
+  };
+  for(const time of ['','24:00','07:60','8:00','17:42:12']){
+    await save(time);
+    assert.match(el('scheduleInfo').textContent,/有效时间/);
+  }
+  assert.equal(posts,0);
+  await save('09:06');
+  assert.equal(posts,1);
+  assert.match(el('scheduleInfo').textContent,/请刷新/);
+  assert.equal(el('savedPushTime').textContent,'18:45');
+  status.revision++;status.pushTime='07:32';
+  poll();await setImmediate();
+  assert.equal(el('savedPushTime').textContent,'07:32');
+  assert.equal(el('pushTime').value,'09:06');
+  assert.match(el('issue').textContent,/其他设备/);
+  await el('exit').onclick();
+  assert.equal(el('savedPushTime').textContent,'');
+  assert.equal(el('pushTime').value,'');
+});
+
 test('管理台可按分类筛选、重试并保存所选任务优先级，其他机器人不能调用分类',async()=>{
   const {el,document}=page();
   const state={...modelDefaults,configured:true,appId:'123456',archiveApps:['123456','987654'],groups:['课业'],
@@ -310,6 +410,75 @@ test('管理台可按分类筛选、重试并保存所选任务优先级，其�
   el('choosePage').checked=true;el('choosePage').onchange();
   await el('classifyRecords').onclick();
   assert.equal(calls.at(-1).path,'/api/archive');
+});
+
+test('自动刷新任务、信息和各档优先级，保留操作中的筛选与选择，已分类任务可重新评估',async()=>{
+  const {el,document}=page();
+  const state={...modelDefaults,configured:true,appId:'123456',archiveApps:['123456'],groups:['课业'],
+    binding:'bound',phase:'online',revision:4,aiStatus:'',aiEnabled:true,aiReady:true,changed:2,erased:0};
+  const rows=['高','中','低',''].map((priority,i)=>({
+    id:'id'+i,text:'记录'+i,kind:'任务',priority,group:'课业',stamp:'2026-12-14 20:00:00',at:1
+  }));
+  const calls=[];
+  let poll,prompt,wait;
+  async function fetch(path,opts){
+    const body=opts.body && JSON.parse(opts.body);
+    calls.push({path,body});
+    if(path==='/api/archive'){
+      if(wait)await wait.promise;
+      const items=rows.filter(r=>!body.kind || r.kind===body.kind);
+      return Response.json({...state,page:body.page,total:items.length,count:rows.length,pageSize:25,items});
+    }
+    if(path==='/api/classify'){
+      rows[1].priority='低';state.changed++;
+      return Response.json({updated:1,changed:state.changed,erased:state.erased});
+    }
+    return Response.json(state);
+  }
+  runInNewContext(readFileSync(new URL('./web/ui.js',import.meta.url),'utf8'),{
+    document,fetch,AbortSignal,window:{addEventListener(){}},setInterval:fn=>{poll=fn;},confirm:text=>{prompt=text;return true;}
+  });
+  await setImmediate();
+  const sync=async()=>{poll();await setImmediate();};
+  const badges=()=>el('items').querySelectorAll('span').map(node=>node.textContent);
+  await el('showRecords').onclick();
+  assert.deepEqual(badges(),['任务 · 建议高优先级','任务 · 建议中优先级','任务 · 建议低优先级','任务']);
+  Object.assign(rows[0],{kind:'信息',priority:''});
+  rows[1].priority='高';state.changed++;
+  await sync();
+  assert.deepEqual(badges(),['信息','任务 · 建议高优先级','任务 · 建议低优先级','任务']);
+  el('recordKind').value='任务';
+  state.changed++;
+  await sync();
+  assert.equal(calls.at(-1).path,'/api/status');
+  assert.equal(el('recordKind').value,'任务');
+  await el('filters').onsubmit({preventDefault(){}});
+  wait=Promise.withResolvers();
+  state.changed++;
+  await sync();
+  assert.equal(calls.at(-1).body.kind,'任务');
+  const first=el('items').querySelectorAll('input')[0];
+  first.checked=true;first.onchange();
+  wait.resolve();await setImmediate();
+  await sync();
+  assert.equal(calls.at(-1).path,'/api/status');
+  assert.match(el('archiveInfo').textContent,/保留你的操作/);
+  assert.equal(el('items').querySelectorAll('input')[0].checked,true);
+  await el('classifyRecords').onclick();
+  assert.match(prompt,/替换所选记录的分类和优先级，包括你手动确认过的结果/);
+  assert.equal(calls.at(-2).path,'/api/classify');
+  assert.deepEqual(calls.at(-2).body.ids,['id1']);
+  assert.equal(badges()[0],'任务 · 建议低优先级');
+  el('retire').open=true;
+  state.changed++;
+  await sync();
+  assert.equal(calls.at(-1).path,'/api/status');
+  assert.equal(el('retire').open,true);
+  el('retire').open=false;
+  Object.assign(rows[1],{kind:'信息',priority:''});
+  await sync();
+  assert.equal(calls.at(-1).body.kind,'任务');
+  assert.doesNotMatch(el('items').textContent,/记录1/);
 });
 
 test('可在关闭 AI 时分别设置模型，恢复推荐组合无需启用，进行中的对话可只切换模型',async()=>{
