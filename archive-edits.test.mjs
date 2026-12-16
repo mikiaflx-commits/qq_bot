@@ -195,3 +195,108 @@ test('原任务超过 600 字时只允许单改优先级，正文最长 24000 �
   assert.equal(saved.items[2].priority,'中');
   assert.equal(saved.at,5000);
 });
+
+function taskDeletes(a) {
+  return a.list({kind:'任务'}).items.map(({id,group,at,text,kind,priority})=>({
+    action:'delete',id,group,expected:{at,text,kind,priority}
+  }));
+}
+
+test('确认删除五条历史任务，只删除指定编号，保留同名任务、信息、绑定和去重状态',t=>{
+  const {a,file,reopen,state,rows,snapshot}=setup(t);
+  const {added}=a.commit({...state,rows:[
+    {group:'甲组',at:1000,items:[rows[0].items[1]]},
+    {group:'乙组',at,items:['高','低','中','高'].map((priority,i)=>({
+      text:i===0?'长'.repeat(23999)+'尾':'资料'+i,kind:'任务',priority,rank:1
+    }))}
+  ]});
+  a.applyChanges([add],at);
+  const keep=added[0].id,changes=taskDeletes(a).filter(c=>c.id!==keep);
+  const original=structuredClone(changes),before=snapshot();
+  const removed=new Set(changes.map(c=>c.id));
+  assert.equal(a.deleteTasks(changes),5);
+  assert.deepEqual(changes,original);
+  assert.deepEqual(snapshot(),{meta:before.meta,entries:before.entries.filter(e=>!removed.has(e.id))});
+  const data=readFileSync(file);
+  for(const entry of before.entries.filter(e=>removed.has(e.id))) {
+    for(const value of [entry.id,entry.wrapped,entry.payload])assert.equal(data.includes(value),false);
+  }
+  for(const suffix of ['-journal','-wal','-shm'])assert.equal(existsSync(file+suffix),false);
+  const b=reopen();
+  assert.deepEqual(b.read(),state);
+  assert.deepEqual(taskDeletes(b).map(c=>c.id),[keep]);
+  assert.equal(b.list({kind:'信息'}).total,1);
+  assert.equal(b.list({kind:'未分类'}).total,1);
+  assert.equal(b.loadChatRows().flatMap(r=>r.items).length,3);
+  assert.throws(()=>b.deleteTasks(changes),{code:409});
+  assert.throws(()=>b.applyLabels([{id:changes[0].id,kind:'任务',priority:'低'}]),{code:409});
+  assert.equal(b.deleteTasks(taskDeletes(b)),1);
+  assert.equal(b.list({kind:'任务'}).total,0);
+  assert.equal(b.remove([b.list({kind:'信息'}).items[0].id]),1);
+});
+
+test('任务删除拒绝混合指令、非任务、重复编号、超量和不完整快照',t=>{
+  const {a,edits:[edit],snapshot}=setup(t);
+  const [one]=taskDeletes(a),before=snapshot();
+  const oversized=Array.from({length:6},(_,i)=>({...one,id:String(i).padStart(32,'0')}));
+  for(const changes of [null,{},[],[null],new Array(2),[one,one],oversized,[one,edit],[one,add],
+    ...[{action:'remove'},{action:'edit'},{id:'bad'},{text:'附带改写'},{group:''},{group:'【甲组】'},
+      {expected:null},{expected:{}},{expected:[]}
+    ].map(patch=>[{...one,...patch}]),
+    ...[{at:NaN},{at:-1},{at:1.5},{text:' '},{text:123},{kind:'未分类',priority:''},
+      {kind:'信息',priority:''},{priority:'无'},{priority:undefined},{other:true}
+    ].map(patch=>[{...one,expected:{...one.expected,...patch}}])
+  ])assert.throws(()=>a.deleteTasks(changes),{code:400});
+  assert.throws(()=>a.applyChanges([one],at),{code:400});
+  assert.deepEqual(snapshot(),before);
+});
+
+test('同批任一任务与确认时不符、被重分类或已删除时拒绝整批，不能跨机器人删除',t=>{
+  const {a,reopen,edits:[unclassified],file,snapshot}=setup(t);
+  a.applyChanges([add,{...add,text:'带文件',kind:'任务',priority:'中'}],at);
+  const [one,two]=taskDeletes(a),before=snapshot();
+  const info=a.list({kind:'信息'}).items[0];
+  for(const other of [
+    {...two,group:'其他组'},
+    ...[{at:999},{text:two.expected.text+' '},{priority:'高'}].map(patch=>({
+      ...two,expected:{...two.expected,...patch}
+    })),
+    {...two,id:unclassified.id,expected:{...two.expected,text:unclassified.expected.text}},
+    {...one,id:info.id,expected:{...one.expected,text:info.text}}
+  ]) {
+    assert.throws(()=>a.deleteTasks([one,other]),{code:409});
+    assert.deepEqual(snapshot(),before);
+  }
+  assert.throws(()=>reopen('654321').deleteTasks([one]),{code:409});
+  const b=reopen();
+  b.applyLabels([{id:two.id,kind:'信息',priority:''}]);
+  const relabeled=snapshot();
+  assert.throws(()=>a.deleteTasks([one,two]),{code:409});
+  assert.deepEqual(snapshot(),relabeled);
+  b.remove([two.id]);
+  const after=snapshot();
+  assert.throws(()=>a.deleteTasks([one,two]),{code:409});
+  assert.deepEqual(snapshot(),after);
+  b.clear();
+  assert.throws(()=>a.deleteTasks([one]),{code:409});
+  assert.equal(existsSync(file),false);
+});
+
+test('忽略删除、恢复旧记录、额外删除或 SQLite 执行出错都会回滚',t=>{
+  const {a,file,snapshot}=setup(t);
+  a.applyChanges([{...add,kind:'任务',priority:'中'}],at);
+  const changes=taskDeletes(a),before=snapshot();
+  for(const [sql,expected] of [
+    ['BEFORE DELETE ON entries WHEN OLD.seq=3 BEGIN SELECT RAISE(IGNORE); END',{code:409}],
+    ['AFTER DELETE ON entries WHEN OLD.seq=3 BEGIN INSERT INTO entries VALUES '+
+      '(OLD.seq,OLD.id,OLD.at,OLD.batch,OLD.wrapped,OLD.payload); END',{code:409}],
+    ['AFTER DELETE ON entries WHEN OLD.seq=3 BEGIN DELETE FROM entries WHERE seq=1; END',{code:409}],
+    ["AFTER DELETE ON entries WHEN OLD.seq=3 BEGIN SELECT RAISE(FAIL,'test failure'); END",/test failure/]
+  ]) {
+    const db=new DatabaseSync(file);
+    try {db.exec('DROP TRIGGER IF EXISTS interfere; CREATE TRIGGER interfere '+sql);}
+    finally {db.close();}
+    assert.throws(()=>a.deleteTasks(changes),expected);
+    assert.deepEqual(snapshot(),before);
+  }
+});

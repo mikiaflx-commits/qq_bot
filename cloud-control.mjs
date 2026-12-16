@@ -83,8 +83,7 @@ export function cloudControl(root, makeBot = newBot, makeAnalyzer = createAnalyz
     if(action!=='remove' || body.confirm!==true)throw new Problem(400,'请确认删除所选记录。');
     if(body.erased!==erased)throw new Problem(409,'其他设备已删除记录，请刷新后重新选择。');
     const removed=storage.remove(body.ids);
-    erased++;changed++;
-    resetAnalyzer();
+    afterRemoval();
     return {removed,changed,erased};
   }
   const status = () => ({
@@ -99,6 +98,10 @@ export function cloudControl(root, makeBot = newBot, makeAnalyzer = createAnalyz
     analyzer?.stop();
     analyzer=undefined;
     aiStatus='';
+  }
+  function afterRemoval() {
+    erased++;changed++;
+    resetAnalyzer();
   }
 
   function launch() {
@@ -123,6 +126,13 @@ export function cloudControl(root, makeBot = newBot, makeAnalyzer = createAnalyz
         read:()=>storage.read(),
         loadRows:storage.loadRows,
         loadChatRows:storage.loadChatRows,
+        deleteTasks:changes=>{
+          if(busy || generation!==attempt || signaler.signal.aborted || !cfg.aiEnabled || !cfg.aiKey ||
+             changes.some(c=>processing.has(c.id)))throw new Problem(409,'设置已变化或原记录正在分类。');
+          const removed=storage.deleteTasks(changes);
+          afterRemoval();
+          return removed;
+        },
         applyChanges:(changes,at)=>{
           if(busy || generation!==attempt || signaler.signal.aborted || !cfg.aiEnabled || !cfg.aiKey ||
              changes.some(c=>!cfg.groups.includes(c.group) || blocked(c.text) || mask(c.text)!==c.text))

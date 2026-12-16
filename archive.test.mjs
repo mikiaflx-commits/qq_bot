@@ -369,6 +369,141 @@ test('对话中关闭会中断尚未完成的图片下载，不提交图片也�
 const taskDraft={action:'add',source:0,group:1,text:'周五交报告',kind:'任务',priority:'高'};
 const noticeDraft={action:'add',source:0,group:1,text:'教室改到东楼',kind:'信息',priority:'无'};
 const plan=(...changes)=>response(JSON.stringify({changes,needsDetails:false,reply:''}));
+test('AI 可查跨年和已移除科目的历史任务，页内编号匹配展示顺序，删除后网页、问答和列表同步清除',async t=>{
+  let clock=time;
+  t.mock.method(Date,'now',()=>clock);
+  const f=await running(t,()=>response('优先做年度项目。'));
+  await f.post('提交旧实验报告');
+  clock+=400*86400000;
+  await f.update('save',{appId,appSecret:'',groups:['新课程']});
+  await f.post('【新课程】提交年度项目\n开课通知');
+  await f.post('使用AI');
+  const list=await f.post('历史任务');
+  assert.match(list,/1\. .*新课程.*\n提交年度项目[\s\S]*2\. .*课业.*\n提交旧实验报告/);
+  assert.equal(f.requests.length,0);
+  assert.match(await f.post('查看历史任务记录，第二条跟第一条哪个更急？'),/优先做年度项目/);
+  const call=f.requests.at(-1);
+  assert.equal(call.text,undefined);
+  const context=JSON.parse(call.input[0].content);
+  assert.equal(context.taskCount,2);
+  assert.equal(context.messages[0].text,'提交旧实验报告');
+  assert.deepEqual(context.taskPage,[{position:1,id:2},{position:2,id:1}]);
+  for(const item of f.list().items)assert.ok(!call.input[0].content.includes(item.id));
+  const before=f.list();
+  const preview=await f.post('删除第2条任务');
+  assert.match(preview,/尚未删除[\s\S]*课业.*2024-01-01.*高优先级\n提交旧实验报告[\s\S]*确认删除/);
+  assert.doesNotMatch(preview,/年度项目|开课通知/);
+  assert.match(await f.post('确认保存'),/没有删除/);
+  assert.deepEqual(f.list(),before);
+  const receipt=await f.post('确认删除');
+  assert.match(receipt,/永久删除 1 条任务/);
+  assert.doesNotMatch(receipt,/旧实验报告/);
+  assert.equal(f.control.status().chatActive,true);
+  assert.equal(f.list().erased,before.erased+1);
+  assert.equal(f.list().changed,before.changed+1);
+  assert.deepEqual(f.list().items.map(i=>i.text),['开课通知','提交年度项目']);
+  assert.match(await f.post('确认删除'),/没有有效/);
+  assert.match(await f.post('删除任务 1'),/请先发/);
+  assert.equal(f.requests.length,1);
+  await f.post('还有什么待办？');
+  const after=f.requests.at(-1).input;
+  assert.equal(after.length,2);
+  assert.deepEqual(JSON.parse(after[0].content).taskPage,[]);
+  assert.doesNotMatch(JSON.stringify(after),/旧实验报告|哪个更急/);
+  assert.doesNotMatch(await f.post('历史任务'),/旧实验报告/);
+});
+
+test('删除预览须送达本人，预览发送中、非本人、重放和迟到的确认不能删除',async t=>{
+  const f=await running(t,()=>response('unused'));
+  await f.post('提交时间表');
+  await f.post('使用AI');
+  await f.post('历史任务');
+  const send=f.bot.sendText.bind(f.bot),seen=Promise.withResolvers(),delivery=Promise.withResolvers();
+  f.bot.sendText=async(target,content)=>{
+    if(content.includes('尚未删除')){
+      seen.resolve();
+      await delivery.promise;
+      throw Error('模拟发送失败');
+    }
+    return send(target,content);
+  };
+  const event=(content,messageId,senderId='user')=>f.bot.emit('message',{},
+    {content,messageId,senderId,kind:'c2c',replyTarget:{scope:'c2c',targetId:senderId,msgId:messageId}});
+  event('删除任务 1','preview');
+  await seen.promise;
+  assert.match(await f.post('确认删除'),/没有有效/);
+  const earlyId='m'+f.seq;
+  delivery.resolve();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(await f.post('确认删除'),/没有有效/);
+  f.bot.sendText=send;
+  assert.match(await f.post('删除任务 1'),/删除预览/);
+  event('确认删除','stranger-event','other');
+  event('确认删除',earlyId);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.list().total,1);
+  f.remove(f.list().items);
+  assert.match(await f.post('确认删除'),/没有有效/);
+  assert.equal(f.list().erased,1);
+});
+
+test('按内容匹配只接受独立的来源列表，信息和伪造字段拒绝，取消与确认保存不会删除',async t=>{
+  let match;
+  const f=await running(t,body=>body.text?.format.name==='task_deletion'?response(JSON.stringify(match)):response('已删除任务'));
+  await f.post('提交申请\n讲座活动\n提交报告');
+  await f.post('使用AI');
+  for(match of [{sources:[2]},{sources:[1,2]},{sources:[1,3],text:'伪造'},{sources:[9]},{sources:[]}]){
+    assert.match(await f.post('请删除课业的提交申请任务'),/未删除/);
+    assert.match(await f.post('确认删除'),/没有有效/);
+  }
+  match={sources:[1,3]};
+  assert.match(await f.post('删除课业的提交申请和提交报告两条任务'),/提交申请[\s\S]*提交报告/);
+  assert.equal(f.requests.at(-1).text.format.name,'task_deletion');
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1).input),/课业/);
+  await f.post('取消');
+  assert.match(await f.post('确认删除'),/没有有效/);
+  assert.equal(f.list().total,3);
+  assert.doesNotMatch(await f.post('不要删除任务'),/已删除任务|删除预览/);
+  assert.equal(f.requests.at(-1).text,undefined);
+  await f.post('删除课业的提交申请和提交报告两条任务');
+  assert.match(await f.post('确认删除'),/永久删除 2 条任务/);
+  assert.deepEqual(f.list().items.map(i=>i.text),['讲座活动']);
+});
+
+test('列表和删除预览分别过期，附件、关闭、网页重分类和普通新问题不能导致误删',async t=>{
+  let clock=time;
+  t.mock.method(Date,'now',()=>clock);
+  const f=await running(t,()=>response('可以先做作业。'));
+  await f.post('提交表格');
+  await f.post('使用AI');
+  await f.post('任务');
+  clock+=300000;
+  assert.match(await f.post('删除任务 1'),/请先发/);
+  const preview=async()=>{
+    await f.post('任务');
+    assert.match(await f.post('删除任务 1'),/尚未删除/);
+  };
+  await preview();
+  clock+=300000;
+  assert.match(await f.post('确认删除'),/没有有效/);
+  for(const action of ['取消','关闭','先做什么？','任务','退出','带附件']){
+    await preview();
+    if(action==='带附件')await f.post('确认删除',[{content_type:'text/plain'}]);
+    else await f.post(action);
+    assert.match(await f.post('确认删除'),/没有有效/);
+    if(action==='关闭')await f.post('使用AI');
+  }
+  assert.match(await f.post('删除提交表格的任务',photos),/本次未删除/);
+  assert.equal(f.photos.length,0);
+  await preview();
+  const {items,erased}=f.list();
+  f.labels=()=>response('{"labels":[{"index":1,"kind":"信息","priority":"无"}]}');
+  await f.control.manage('classify',{appId,ids:[items[0].id],erased,revision:f.control.status().revision});
+  assert.match(await f.post('确认删除'),/未能删除/);
+  assert.equal(f.list().items[0].kind,'信息');
+  assert.equal(f.list().erased,erased);
+});
+
 test('QQ 和网页共用持久化分类，摘要模型报中不能覆盖已保存的高，即使有新的低优先级记录',async t=>{
   const f=await running(t,()=>response(JSON.stringify({items:[
     {kind:'任务',priority:'中',reason:'误判',summary:'误报中优先级',deadline:'',sources:[1]}
