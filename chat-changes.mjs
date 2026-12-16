@@ -8,6 +8,9 @@ export function declinesChange(text) {
 // 只看本人本轮输入的文字，不从截图、存档、模型回复中触发写入流程。
 export function requestsChange(text) {
   if(typeof text!=='string' || declinesChange(text))return false;
+  // “查看历史记录”中的“记录”是名词，不能把正常查阅引入变更草稿。
+  text=text.replace(/(?:历史|任务|信息|归档|之前的?|过去的?|已有|所有|全部|查看|查询|哪些|我的|已保存的?)记录/gu,'资料')
+    .replace(/(?:保存|归档|收录|记录)(?:过的?|下来的|的|了哪些|了什么|了多少)/gu,'资料');
   if(priorityIntent(text))return true;
   return /添加|新增|新建|创建|建一|建个|加[到进入上一个为]|补充|补上|增补|记[下录住成到为一进入]|登记|录入|收录|归档|列[入为到]|设[为成]|保存|存[为进成到下入一]|写[入进到]|放[到入进]|纳入|收进|转[成为]|变成|(?:当作|作为|当成|算作|算成).{0,6}(?:任务|信息|待办)|改|修正|替换|换[成为]|调整|更正|更换|更新|变更|重新分类|移至|推迟|提[前高]|延[长后期]|调[高低至到]|挪到|(?:帮我|给我|请)(?:把.*)?[记存加写]|(?:add|create|save|edit|update|change|modify)\b/i.test(text);
 }

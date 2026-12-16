@@ -82,6 +82,31 @@ function validLabel(kind,priority) {
 function validTime(at) {
   return Number.isSafeInteger(at) && at>=0 && at<=8640000000000000-8*3600000;
 }
+function validGroup(group) {
+  return typeof group==='string' && !!group && group.length<=24 && group===group.trim() && !/[【】\r\n]/.test(group);
+}
+function verifySnapshot(entry,group,expected) {
+  if(entry.group!==group || entry.at!==expected.at || entry.item.text!==expected.text ||
+     (entry.item.kind??'未分类')!==expected.kind || (entry.item.priority??'')!==expected.priority)stale();
+}
+function exactFields(value,fields) {
+  return value && typeof value==='object' && !Array.isArray(value) &&
+    Object.keys(value).length===fields.length && fields.every(key=>Object.hasOwn(value,key));
+}
+function checkTaskDeletes(changes) {
+  if(!Array.isArray(changes) || !changes.length || changes.length>5)invalid();
+  const ids=changes.map(change=>change?.id);
+  checkIds(ids,5);
+  for(const change of changes) {
+    if(!exactFields(change,['action','id','group','expected']) ||
+       change.action!=='delete' || !validGroup(change.group))invalid();
+    const {expected}=change;
+    if(!exactFields(expected,['at','text','kind','priority']) || !validTime(expected.at) ||
+       typeof expected.text!=='string' || !expected.text.trim() ||
+       expected.kind!=='任务' || !validLabel(expected.kind,expected.priority))invalid();
+  }
+  return ids;
+}
 function checkChanges(changes,at) {
   if(!Array.isArray(changes) || !changes.length || changes.length>5 || !validTime(at))invalid();
   const edits=[];
@@ -91,7 +116,7 @@ function checkChanges(changes,at) {
     // 允许对原有长任务只改优先级。写入事务仍会逐字复核数据库里的旧正文和标签。
     const priorityOnly=action==='edit' && kind==='任务' && expected?.kind==='任务' &&
       text===expected.text && priority!==expected.priority;
-    if(typeof group!=='string' || !group || group.length>24 || group!==group.trim() || /[【】\r\n]/.test(group) ||
+    if(!validGroup(group) ||
        typeof text!=='string' || !text.trim() || text.length>(priorityOnly?24000:600) || !validLabel(kind,priority))invalid();
     if(action==='add') {
       if('id' in change || 'expected' in change)invalid();
@@ -281,11 +306,31 @@ export function archive(root,appId,master) {
             continue;
           }
           const entry=read(token);
-          if(entry.group!==group || entry.at!==expected.at || entry.item.text!==expected.text ||
-             (entry.item.kind??'未分类')!==expected.kind || (entry.item.priority??'')!==expected.priority)stale();
+          verifySnapshot(entry,group,expected);
           written.push(update(entry,{...item,editedAt:at}));
         }
         return verifyWrites(read,written);
+      }));
+    },
+    deleteTasks(changes) {
+      const ids=checkTaskDeletes(changes);
+      if(!existsSync(file))stale();
+      return use(db=>transaction(db,()=>{
+        // 持有写锁时逐条解密核对确认时的任务，整批符合才允许删除。
+        const read=lookup(db);
+        for(const [index,id] of ids.entries()) {
+          const entry=read(id);
+          if(entry.item.kind!=='任务')stale();
+          verifySnapshot(entry,changes[index].group,changes[index].expected);
+        }
+        const where=' WHERE id IN ('+ids.map(()=>'?').join(',')+')';
+        const total=db.prepare('SELECT total_changes() AS n');
+        const before=total.get().n;
+        const removed=db.prepare('DELETE FROM entries'+where).run(...ids).changes;
+        // changes 仅统计 DELETE 本身。再核对附带写入次数和剩余记录，异常时整批回滚。
+        if(removed!==ids.length || total.get().n-before!==removed ||
+           db.prepare('SELECT 1 FROM entries'+where).get(...ids))stale();
+        return removed;
       }));
     },
     list({page=1,query='',group='',from='',to='',kind=''}) {

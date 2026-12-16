@@ -3,6 +3,7 @@ import {blocked,forDelivery} from './protection.mjs';
 import {couldBeCommand} from './command.mjs';
 import {hasImages} from './qq-images.mjs';
 import {historyPage} from './history.mjs';
+import {deletionRequest,deletionPreview,pageHint} from './task-deletion.mjs';
 import {DAY, digest, evening, extract, latestCutoff, stamp, fullStamp, dayStart, defaultPushTime} from './digest.mjs';
 
 export function checkGroups(groups) {
@@ -65,6 +66,8 @@ export function createAssistant({groups, store, send, getAI, getSchedule=()=>({p
     '状态 · 查看推送结果　帮助 · 查看指令',
     ...(getAI?['','使用AI · 根据全部保留文字提问，可附图',
       '对话中可说“给'+groups[0]+'新增任务，周五交报告”或“把交报告的截止日改成周六”。',
+      '历史任务 · 查看服务器上的任务。对话中可按本页编号发“删除任务 2”，也可按内容请求删除。',
+      '确认删除 · 核对删除预览后 5 分钟内单独发送，永久删除，无法撤销',
       '确认保存 / 取消 · 处理当前预览，5 分钟内有效',
       '关闭 / 结束 · 清空对话和未保存的预览。对话中也能查汇总、任务和信息，普通收录请先结束对话。',
       '启用 AI 后可直接发图片。原图会交给 OpenAI，请先遮盖隐私。',
@@ -76,14 +79,16 @@ export function createAssistant({groups, store, send, getAI, getSchedule=()=>({p
 
   async function historyQuery(query,turnPage=false) {
     const {filter,only,end,page}=query;
-    const rows=fetchRows(0,end).filter(r=>r.at<end);
-    const result=historyPage(rows,{only,filter,page,archive:!!store.loadRows});
+    const numbered=!!(filter==='任务' && state.chatActive && store.deleteTasks && store.loadChatRows && getAI?.());
+    const rows=(numbered?store.loadChatRows(0,end):fetchRows(0,end)).filter(r=>r.at<end);
+    const result=historyPage(rows,{only,filter,page,archive:!!store.loadRows,numbered});
     if(result.empty){
       if(!turnPage)lastQuery=undefined;
       return result.empty;
     }
     lastQuery=query;
     const {title,list,footer}=result;
+    if(numbered)return {content:list+footer+'\n本页编号 5 分钟内有效。可发“删除任务 1”查看删除预览。',taskIds:result.taskIds};
     // 查分类时直接返回实际保存值，避免让模型另判一次，或在筛选前丢掉旧任务。
     const analyze=!filter && !result.split && getAI?.();
     if(!analyze)return list+footer;
@@ -124,16 +129,40 @@ export function createAssistant({groups, store, send, getAI, getSchedule=()=>({p
     chat.ai.signal.removeEventListener('abort',closeChat);
     chat.controller.abort();
     chat.history.length=0;
+    chat.page=undefined;
     chat=undefined;
   }
-  function confirmDraft(t) {
+  function sessionFor(ai){
+    if(!chat){
+      chat={ai,controller:new AbortController(),history:[],queue:Promise.resolve(),count:0,turn:0};
+      ai.signal.addEventListener('abort',closeChat,{once:true});
+    }
+    return chat;
+  }
+  function confirmDraft(t,deleting=false) {
     const draft=chat?.draft;
     if(!draft || t>=draft.expires || chat.ai!==getAI?.() || chat.ai.signal.aborted ||
       draft.epoch!==store.epoch?.() || !state.chatActive) {
       if(draft)discardDraft(chat);
+      if(deleting)return '没有有效的删除预览，未删除。请进入“使用AI”，重新指定任务。';
       return '没有有效的待保存预览，未写入。请在“使用AI”对话中重新说明要新增或修改的内容。';
     }
+    if(deleting!==draft.deleting)return deleting?
+      '当前是保存预览，没有删除任务。请先核对预览，或发“取消”。':
+      '当前是删除预览，没有删除任务。请核对后单独发“确认删除”，或发“取消”。';
     discardDraft(chat);
+    if(deleting){
+      try {
+        const removed=store.deleteTasks(draft.changes);
+        // 云端删除会中止当前分析器，清空问答、列表编号和其他未完成请求。
+        closeChat();
+        lastQuery=undefined;
+        if(!removed || removed!==draft.changes.length)return '删除结果无法核实，请在管理台核对。';
+        return '已从服务器永久删除 '+removed+' 条任务。已清空本次问答和列表编号，仍在 AI 对话中。';
+      } catch {
+        return '未能删除，任务可能已变化或正在分类。请重新发送“历史任务”核对。';
+      }
+    }
     let count;
     try {
       count=store.applyChanges(draft.changes,t);
@@ -151,7 +180,7 @@ export function createAssistant({groups, store, send, getAI, getSchedule=()=>({p
     return '已保存 '+count+' 条 · 新增 '+added+' 条，修改 '+(count-added)+' 条。\n'+
       receipts.join('\n')+'\n'+fullStamp(t)+'（北京时间）。仍在 AI 对话中，可继续提问。';
   }
-  function converse(text,reply,attachments) {
+  function converse(text,reply,attachments,hasAttachment) {
     const ai=getAI?.();
     if (!ai) return reply('AI 暂未启用，问题未归档。请在管理台启用 AI，或发“关闭”恢复收录。');
     if (attachments && (!text || text==='[图片]')) text='请解读这次附图，说明图中有哪些信息、任务和时间要求。';
@@ -163,36 +192,48 @@ export function createAssistant({groups, store, send, getAI, getSchedule=()=>({p
       discardDraft(chat);
       return reply('问题过长，请分段发送，每次最多 4000 个字符。');
     }
-    if (!chat) {
-      chat={ai,controller:new AbortController(),history:[],queue:Promise.resolve(),count:0,turn:0};
-      ai.signal.addEventListener('abort',closeChat,{once:true});
-    }
-    const current=chat;
+    const current=sessionFor(ai);
     const continuation=!!current.clarify;
     discardDraft(current);
+    const request=deletionRequest(text);
+    if(request && hasAttachment)return reply('删除请求请单独发送文字，不能根据附件删除。本次未删除。');
+    if(request?.hint)return reply(request.hint);
+    const deleting=!!(request?.byContent || request?.position);
+    if(deleting && !store.deleteTasks)return reply('当前服务不支持删除预览，本次未删除。');
     const turn=current.turn;
+    const page=current.page;
     if (current.count>=4) return reply('前面的问题仍在处理，请稍后再发这条。发“关闭”可取消。');
     current.count++;
     const work=current.queue.then(async()=>{
       if (current!==chat) return;
       const rows=store.loadChatRows?.()??fetchRows();
       const epoch=store.epoch?.();
-      const workspace=store.applyChanges?{groups,current:state.current,continuation}:undefined;
-      const answer=await ai.chat({rows,groups:withArchivedGroups(rows),text,attachments,history:current.history,
+      const taskIds=page && current.page===page && now()<page.expires && page.epoch===epoch &&
+        page.edits===store.reportEpoch?.()?page.ids:undefined;
+      if(request?.position && !taskIds)return reply(pageHint);
+      const workspace=store.applyChanges?{groups,current:state.current,continuation,taskIds,
+        matchDeletion:request?.byContent,readOnly:request?.readOnly}:undefined;
+      const allGroups=withArchivedGroups(rows);
+      let answer=request?.position?{}:await ai.chat({rows,groups:allGroups,text,attachments,history:current.history,
         signal:current.controller.signal,workspace});
       if (current!==chat) return;
+      if(deleting){
+        if(turn!==current.turn || epoch!==store.epoch?.())return reply('本次预览已取消，未删除。');
+        answer=deletionPreview(rows,request,taskIds,answer,allGroups);
+        if(answer.hint)return reply(answer.hint);
+      }
       if (!answer) return reply('这次未能取得完整 AI 回复，请稍后再试或查看管理台。'+(attachments?imageLimits:'')+'仍在对话中，发“关闭”恢复收录。');
       if(answer.changes && (turn!==current.turn || epoch!==store.epoch?.()))
         return reply('本次预览已取消，没有写入记录。');
       await reply(answer.changes?answer.content:'【AI 生成】本轮未写入记录\n'+answer.content);
       if (current!==chat) return;
       const memory={role:'assistant',content:answer.raw};
-      current.history.push({role:'user',content:answer.question},memory);
+      if(!deleting)current.history.push({role:'user',content:answer.question},memory);
       if(turn===current.turn) {
         current.clarify=!!answer.clarify;
         // 预览成功送出后才可确认，排队的下一条提问会使此前草稿失效。
         if(answer.changes && workspace && epoch===store.epoch?.()) {
-          const draft={changes:answer.changes,memory,epoch,expires:now()+300000};
+          const draft={changes:answer.changes,deleting,memory,epoch,expires:now()+300000};
           draft.timer=setTimeout(()=>{if(current.draft===draft)discardDraft(current);},300000);
           draft.timer.unref();
           current.draft=draft;
@@ -230,7 +271,7 @@ export function createAssistant({groups, store, send, getAI, getSchedule=()=>({p
       return ()=>historyQuery(query,true);
     }
     const history = command.match(/^历史[ \t]+([1-5])(?:[ \t]+([^\n]+))?$/);
-    const query = history ?? command.match(/^(汇总|日报|总结|整理|任务|信息)(?:[ \t]+([^\n]+))?$/);
+    const query = history ?? command.match(/^(汇总|日报|总结|整理|历史任务|任务|信息)(?:[ \t]+([^\n]+))?$/);
     if (query) {
       const report = history || query[1] === '日报';
       const arg=query[2]?.trim()||'';
@@ -242,7 +283,7 @@ export function createAssistant({groups, store, send, getAI, getSchedule=()=>({p
         const end=latestCutoff(t,getSchedule().pushTime)-(history?Number(history[1])*DAY:0);
         return ()=>summarize(end-DAY,end,'群消息日报',group);
       }
-      const filter=['任务','信息'].includes(query[1]) ? query[1] : '';
+      const filter=query[1]==='历史任务'?'任务':['任务','信息'].includes(query[1]) ? query[1] : '';
       return ()=>historyQuery({only:group,filter,page:pageMatch?Number(pageMatch[1]):1,end:t+1});
     }
     if (/^历史(?:\s|$)/.test(command)) return possible() && !/^历史(?:\s+\d+)?$/.test(command)?()=>guess(text,t):'发“历史 1”查看上期日报，可回查 1 到 5 期。';
@@ -332,7 +373,7 @@ export function createAssistant({groups, store, send, getAI, getSchedule=()=>({p
         seen:[{id:msg.messageId,at:t}]});
       pin = '';
       notice('bound', '已绑定本人私聊');
-      return reply('绑定成功。请只提交已获授权且不含个人隐私的内容。'+(store.loadRows?'文字在服务期内保存到你从管理台删除。':'')+'\n' + list() + '\n\n' + help());
+      return reply('绑定成功。请只提交已获授权且不含个人隐私的内容。'+(store.loadRows?'文字在服务期内保存到你确认删除。':'')+'\n' + list() + '\n\n' + help());
     }
     if (state.owner !== msg.senderId) return;
     prune(t);
@@ -346,6 +387,7 @@ export function createAssistant({groups, store, send, getAI, getSchedule=()=>({p
     const command=text.replace(/^[/／]/,'');
     const photos=getAI && hasImages(msg.attachments)?msg.attachments:undefined;
     if(!photos && /^(帮助|用法|help)$/i.test(command)) {
+      if(chat?.draft?.deleting)discardDraft(chat);
       save(next);
       return reply(help());
     }
@@ -356,11 +398,19 @@ export function createAssistant({groups, store, send, getAI, getSchedule=()=>({p
       return reply((subject?'已退出【'+subject+'】的连续收录。':'当前没有选中的科目。')+
         (state.chatActive?'仍在 AI 对话中，待保存预览已取消。发“关闭”结束对话。':'普通消息不会自动保存。发“切换 1”重新选择，或用【科目名】单次收录。'));
     }
+    if(command==='确认删除'){
+      save(next);
+      if(msg.attachments?.length || text!=='确认删除'){
+        discardDraft(chat);
+        return reply('只有单独的“确认删除”可以确认。本次预览已取消，未删除。');
+      }
+      return reply(confirmDraft(t,true));
+    }
     if(!msg.attachments?.length && getAI && (command==='确认保存' || command==='取消')) {
       save(next);
       if(command==='确认保存')return reply(confirmDraft(t));
       discardDraft(chat);
-      return reply('已取消待保存的变更，没有写入记录。');
+      return reply('已取消待确认的变更，没有写入或删除记录。');
     }
     if (!photos && (command==='关闭' || command==='结束')) {
       const wasActive=!!state.chatActive;
@@ -376,21 +426,27 @@ export function createAssistant({groups, store, send, getAI, getSchedule=()=>({p
         return reply('AI 暂未启用，请先在云端管理台填写密钥并启用 AI。'+(state.chatActive?'发“关闭”恢复收录。':''));
       }
       const wasActive=!!state.chatActive;
+      if(chat?.draft?.deleting)discardDraft(chat);
       save({...next,chatActive:true});
       notice('chat',true);
       return reply((wasActive?'已在 AI 对话中。':'已进入 AI 对话。')+(state.current?'当前科目【'+state.current+'】。':'新增时请写明科目。')+
         '\n可问“我只有一小时，先做什么？”也可要求新增或修改任务和信息。先核对预览，再单独发“确认保存”或“取消”。'+
-        '\n每次提问会将本机器人的全部未删除文字、问题、本次附图和近期问答发给 OpenAI。图片请先遮盖隐私。历史较长时会分批调用并增加用量。普通问答不归档，日报照常。发“帮助”查指令，发“关闭”清空问答并结束对话。');
+        '\n发“历史任务”查看服务器上的任务。可发“删除任务 2”或“删除周五交报告的任务”，核对预览后单独发“确认删除”。'+
+        '\n向 AI 提问或按内容匹配任务时，会将本机器人的全部未删除文字、问题、本次附图和近期问答发给 OpenAI。按页编号查删无需调用模型。图片请先遮盖隐私。历史较长时会分批调用并增加用量。普通问答不归档，日报照常。发“帮助”查指令，发“关闭”清空问答并结束对话。');
     }
     // 对话中明确发查询指令也从归档读取。含附图或其他自然语言的问题继续交给对话模型。
     let answer;
-    if(state.chatActive && !photos && /^(?:(?:任务|信息|汇总|整理|总结)(?:[ \t]|$)|(?:上|下)一页$)/.test(command)){
+    if(state.chatActive && !photos && /^(?:(?:历史任务|任务|信息|汇总|整理|总结)(?:[ \t]|$)|(?:上|下)一页$)/.test(command)){
       const query=interpret(text,t,next,true);
       if(query!==unknown)answer=query;
     }
     if (state.chatActive && !answer) {
       save(next);
-      return converse(text,reply,photos);
+      return converse(text,reply,photos,!!msg.attachments?.length);
+    }
+    if(!state.chatActive && !msg.attachments?.length && getAI && /^(?:删除|删掉|移除)(?:任务|第)/.test(command)){
+      save(next);
+      return reply('请先发“使用AI”，再发“历史任务”核对后提出删除请求。本次未收录或删除。');
     }
     const epoch=store.epoch?.();
     if(photos) {
@@ -398,12 +454,25 @@ export function createAssistant({groups, store, send, getAI, getSchedule=()=>({p
       return reply(epoch===store.epoch?.()?answer:'记录已更新，请在管理台核对。');
     }
     const reportEpoch=store.reportEpoch?.();
+    const viewing=state.chatActive && store.deleteTasks && getAI?.();
+    const session=viewing?sessionFor(viewing):undefined;
+    if(session){
+      session.page=undefined;
+      if(!session.draft || session.draft.deleting)discardDraft(session);
+    }
+    const turn=session?.turn;
     answer ??= interpret(text, t, next);
     // 必须先持久化去重标记，再等待外部服务，否则并发提交的消息会被覆盖。
     const added=save(next);
     if (typeof answer==='function') answer=await answer();
     if(added.length)answer+=await labelsFor(added);
     if(epoch!==store.epoch?.() || !added.length && reportEpoch!==store.reportEpoch?.())return reply('消息记录已更新，请重新查询。');
+    if(answer?.taskIds){
+      await reply(answer.content);
+      if(session && chat===session && session.turn===turn && epoch===store.epoch?.() && reportEpoch===store.reportEpoch?.())
+        session.page={ids:answer.taskIds,epoch,edits:reportEpoch,expires:now()+300000};
+      return;
+    }
     if (msg.attachments?.length && text) answer += '\n附件未读取。';
     return reply(answer);
   }
