@@ -9,15 +9,6 @@
 
 同一个机器人只运行一个版本。两版的设置、绑定和记录各自保存。
 
-## 更新云端版
-
-本私有仓库已配置[自动部署工作流](./.github/workflows/deploy.yml)。合并到 `main` 或直接推送到 `main` 都会触发发布。只更新云端应用，Windows 桌面版仍需在本机单独构建。
-
-1. 提交前检查改动和测试结果。要发布时，将变更合入或推送到 `main`。
-2. 打开 [GitHub Actions 发布记录](https://github.com/mikiaflx-commits/qq_bot/actions/workflows/deploy.yml)，选择最新提交，查看 `test` 和 `deploy` 两个任务。发布日志中的 `Production verified` 后面应是本次提交的 SHA。已过期的提交会跳过发布。
-3. 应用重启后，重新登录[管理台](https://bot.mikiaflx.uk/)查看机器人状态。已保存的设置和记录会保留，进行中的 AI 问答会中断。
-
-部署失败或需要撤销变更时，请看[日常发布与回退](./云端使用说明.md#日常发布与回退)。首次接入自动部署或维护服务器接收端，请看[部署说明](./deploy/README.md)。
 
 ## 安装和测试
 
